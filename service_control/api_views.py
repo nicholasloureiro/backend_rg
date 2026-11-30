@@ -18,9 +18,19 @@ from .order_update import (
     check_total_allowed,
 )
 from .payments import (
+    PaymentLedgerError,
+    append_methods,
     build_payment_entry,
+    entry_local_date_time,
+    is_readable_payment_date,
+    iter_transactions,
     move_sinal_entries_to_date,
+    normalize_payment_method,
+    normalize_payment_timestamp,
+    parse_parcelas,
     payment_details_payload,
+    payment_method_label,
+    payment_methods_string,
     recompute_advance_payment,
     sinal_total,
 )
@@ -90,6 +100,41 @@ _recompute_advance_payment = recompute_advance_payment
 _orders_for_phase_tab = orders_for_phase_tab
 
 MAX_PHASE_PAGE_SIZE = 200
+PAYMENT_DATE_ERROR = "Data do pagamento inválida. Use AAAA-MM-DD ou data e hora ISO."
+
+
+def _first_error(errors, path=""):
+    """("campo.subcampo", mensagem) do primeiro erro de um serializer."""
+    if isinstance(errors, dict):
+        for key, value in errors.items():
+            found = _first_error(value, f"{path}.{key}" if path else str(key))
+            if found:
+                return found
+        return None
+    if isinstance(errors, list):
+        for index, value in enumerate(errors):
+            if isinstance(value, (dict, list)):
+                found = _first_error(value, f"{path}[{index}]")
+            else:
+                found = (path, str(value))
+            if found:
+                return found
+    return None
+
+
+def _invalid_payload(errors):
+    """400 com os erros do serializer.
+
+    is_valid(raise_exception=True) dentro de try/except Exception virava 500:
+    o atendente via "erro interno" por um campo mal preenchido.
+    """
+    found = _first_error(errors)
+    message = "Dados inválidos."
+    if found:
+        message = f"Dados inválidos em {found[0]}: {found[1]}" if found[0] else found[1]
+    return Response(
+        {"error": message, "details": errors}, status=status.HTTP_400_BAD_REQUEST
+    )
 
 
 def _draft_date(raw):
@@ -1661,7 +1706,8 @@ class ServiceOrderMarkRetrievedAPIView(APIView):
                 )
 
             serializer = self.serializer_class(data=request.data)
-            serializer.is_valid(raise_exception=True)
+            if not serializer.is_valid():
+                return _invalid_payload(serializer.errors)
             data = serializer.validated_data
 
             if data.get("receive_remaining_payment"):
@@ -1684,24 +1730,20 @@ class ServiceOrderMarkRetrievedAPIView(APIView):
                 service_order.advance_payment = (service_order.advance_payment or Decimal("0")) + total_paid
 
                 current_details = service_order.payment_details or []
-                formas_pagamento = []
-                for item in payment_forms:
-                    current_details.append(build_payment_entry(
+                new_entries = [
+                    build_payment_entry(
                         float(item["amount"]),
                         item["forma_pagamento"],
                         "restante",
                         data=item.get("data"),
-                    ))
-                    if item["forma_pagamento"] not in formas_pagamento:
-                        formas_pagamento.append(item["forma_pagamento"])
-
-                service_order.payment_details = current_details
-
-                formas_str = ", ".join(formas_pagamento)
-                if service_order.payment_method:
-                    service_order.payment_method = f"{service_order.payment_method}, {formas_str}"
-                else:
-                    service_order.payment_method = formas_str
+                        parcelas=item.get("parcelas"),
+                    )
+                    for item in payment_forms
+                ]
+                service_order.payment_details = current_details + new_entries
+                service_order.payment_method = append_methods(
+                    service_order.payment_method, new_entries
+                )
 
             service_order.data_retirado = timezone.now()
 
@@ -3566,7 +3608,8 @@ class VirtualServiceOrderCreateAPIView(APIView):
         """Criar OS virtual para lançamento de pagamento"""
         try:
             serializer = self.serializer_class(data=request.data)
-            serializer.is_valid(raise_exception=True)
+            if not serializer.is_valid():
+                return _invalid_payload(serializer.errors)
             data = serializer.validated_data
 
             renter = None
@@ -3596,60 +3639,29 @@ class VirtualServiceOrderCreateAPIView(APIView):
                     )
 
             payment_details = []
-            advance_payment = Decimal("0")
-            payment_methods = []
-
-            if data.get("sinal"):
-                sinal = data["sinal"]
-                sinal_amount = Decimal(str(sinal["amount"]))
+            # Estorno = dinheiro saindo: fica positivo no livro (tipo="estorno"),
+            # mas advance_payment cai, para o Financeiro somar negativo (item #5).
+            for tipo in ("sinal", "restante", "indenizacao", "estorno"):
+                item = data.get(tipo)
+                if not item:
+                    continue
                 payment_details.append(build_payment_entry(
-                    float(sinal_amount), sinal["forma_pagamento"], "sinal", data=sinal.get("data"),
+                    Decimal(str(item["amount"])),
+                    item["forma_pagamento"],
+                    tipo,
+                    data=item.get("data"),
+                    parcelas=item.get("parcelas"),
                 ))
-                advance_payment += sinal_amount
-                if sinal["forma_pagamento"] not in payment_methods:
-                    payment_methods.append(sinal["forma_pagamento"])
-
-            if data.get("restante"):
-                restante = data["restante"]
-                restante_amount = Decimal(str(restante["amount"]))
-                payment_details.append(build_payment_entry(
-                    float(restante_amount), restante["forma_pagamento"], "restante", data=restante.get("data"),
-                ))
-                advance_payment += restante_amount
-                if restante["forma_pagamento"] not in payment_methods:
-                    payment_methods.append(restante["forma_pagamento"])
-
-            if data.get("indenizacao"):
-                indenizacao = data["indenizacao"]
-                indenizacao_amount = Decimal(str(indenizacao["amount"]))
-                payment_details.append(build_payment_entry(
-                    float(indenizacao_amount), indenizacao["forma_pagamento"], "indenizacao", data=indenizacao.get("data"),
-                ))
-                advance_payment += indenizacao_amount
-                if indenizacao["forma_pagamento"] not in payment_methods:
-                    payment_methods.append(indenizacao["forma_pagamento"])
-
-            if data.get("estorno"):
-                # Estorno = dinheiro saindo. Amount is stored positively in
-                # payment_details (tipo="estorno") but advance_payment is DECREASED
-                # so finance aggregations show negative value (item #5).
-                estorno = data["estorno"]
-                estorno_amount = Decimal(str(estorno["amount"]))
-                payment_details.append(build_payment_entry(
-                    float(estorno_amount), estorno["forma_pagamento"], "estorno", data=estorno.get("data"),
-                ))
-                advance_payment -= estorno_amount
-                if estorno["forma_pagamento"] not in payment_methods:
-                    payment_methods.append(estorno["forma_pagamento"])
 
             service_order = ServiceOrder.objects.create(
                 renter=renter,
                 client_name=client_name,
-                order_date=timezone.now().date(),
+                # Dia de São Paulo: timezone.now().date() é o dia UTC (vira às 21h).
+                order_date=timezone.localdate(),
                 total_value=data["total_value"],
-                advance_payment=advance_payment,
+                advance_payment=recompute_advance_payment(payment_details),
                 payment_details=payment_details,
-                payment_method=", ".join(payment_methods) if payment_methods else None,
+                payment_method=payment_methods_string(payment_details),
                 observations=data.get("observations", ""),
                 is_virtual=True,
                 created_by=request.user,
@@ -3705,10 +3717,13 @@ class VirtualServiceOrderDeleteAPIView(APIView):
     tags=["service-orders"],
     summary="Resumo financeiro - transações por forma de pagamento",
     description=(
-        "Retorna resumo financeiro com lista de transações e suas formas de pagamento. "
-        "Considera 'sinal' (advance_payment) sempre que presente e 'restante' "
-        "(remaining_payment) apenas quando a OS estiver em fase FINALIZADO. "
-        "Opcionalmente filtra por intervalo de `start_date` e `end_date` (YYYY-MM-DD) aplicados sobre `order_date`."
+        "Retorna resumo financeiro com uma linha por lançamento do livro de pagamentos "
+        "(OS antigas sem livro geram linhas de sinal/restante sem entry_id). "
+        "Forma de pagamento canônica (pix, dinheiro, credito, debito, transferencia, "
+        "link, voucher; nao_informado quando vazia), data e hora no relógio de São Paulo "
+        "(hora nula quando o lançamento só tem a data). `start_date`/`end_date` "
+        "(YYYY-MM-DD) filtram pela data do pagamento; `payment_method=pix,credito` filtra "
+        "linhas, total_amount e contagens, mas totals_by_method cobre o período inteiro."
     ),
     parameters=[
         OpenApiParameter(
@@ -3723,6 +3738,13 @@ class VirtualServiceOrderDeleteAPIView(APIView):
             type=OpenApiTypes.DATE,
             location=OpenApiParameter.QUERY,
             description="Filtrar ordens até esta data (inclusive)",
+            required=False,
+        ),
+        OpenApiParameter(
+            name="payment_method",
+            type=OpenApiTypes.STR,
+            location=OpenApiParameter.QUERY,
+            description="Formas separadas por vírgula (ex.: pix,credito); aceita grafias livres",
             required=False,
         ),
     ],
@@ -3813,162 +3835,59 @@ class ServiceOrderFinanceSummaryAPIView(APIView):
             .order_by("id")
         )
 
-        # Don't filter by order_date here - we'll filter individual transactions by payment date
+        # O período filtra pela data do pagamento (no relógio de São Paulo), não
+        # pela data da OS.
+        method_filter = []
+        for raw in request.GET.get("payment_method", "").split(","):
+            method = normalize_payment_method(raw)
+            if method and method not in method_filter:
+                method_filter.append(method)
 
         transactions = []
         total_amount = Decimal("0")
+        totals_by_method = {}
 
         # Cancelamento preserva caixa (item #12): we INTENTIONALLY do NOT exclude
         # RECUSADA orders here — the money was collected and must show in Financeiro.
         # Only the planilha's total_vendido/total_os metrics exclude RECUSADA.
 
         for order in orders.iterator(chunk_size=2000):
+            client_name = order.renter.name if order.renter else order.client_name
+            phase_name = (
+                order.service_order_phase.name if order.service_order_phase else None
+            )
+            for row in iter_transactions(order):
+                if start_date and row["date"] < start_date:
+                    continue
+                if end_date and row["date"] > end_date:
+                    continue
+                # totals_by_method cobre o período inteiro, para a tela mostrar o
+                # total de cada forma mesmo com o filtro de forma ligado.
+                totals_by_method[row["method"]] = (
+                    totals_by_method.get(row["method"], Decimal("0")) + row["amount"]
+                )
+                if method_filter and row["method"] not in method_filter:
+                    continue
+                transactions.append({
+                    "order_id": order.id,
+                    "entry_id": row["entry_id"],
+                    "transaction_type": row["tipo"],
+                    "amount": row["amount"],
+                    "payment_method": row["method"],
+                    "payment_method_label": payment_method_label(row["method"]),
+                    "parcelas": row["parcelas"],
+                    "date": row["date"],
+                    "time": row["time"],
+                    "is_virtual": order.is_virtual,
+                    "client_name": client_name,
+                    "description": order.observations,
+                    "phase": phase_name,
+                })
+                total_amount += row["amount"]
 
-            try:
-                adv = order.advance_payment if order.advance_payment is not None else 0
-            except Exception:
-                adv = 0
-
-            has_payment_details = order.payment_details and isinstance(order.payment_details, list)
-            if (adv and float(adv) > 0) or has_payment_details:
-                if has_payment_details:
-                    # Get client name
-                    client_name = order.renter.name if order.renter else order.client_name
-
-                    for pag in order.payment_details:
-                        amt = Decimal(str(pag.get("amount", 0)))
-                        pm = pag.get("forma_pagamento", "NÃO INFORMADO")
-                        tipo = pag.get("tipo", "sinal")
-                        pag_data = pag.get("data")
-                        pag_date = None
-                        pag_time = None
-                        if pag_data:
-                            if isinstance(pag_data, str):
-                                pag_date = pag_data[:10]
-                                # Extract time from ISO format (HH:MM:SS)
-                                # Treat midnight (00:00:00) as no time recorded
-                                if len(pag_data) > 10:
-                                    extracted_time = pag_data[11:19]
-                                    if extracted_time and extracted_time != "00:00:00":
-                                        pag_time = extracted_time
-                            else:
-                                pag_date = str(pag_data)[:10]
-                        else:
-                            pag_date = str(order.order_date)
-
-                        # Filter by actual payment date
-                        if start_date and pag_date and pag_date < start_date:
-                            continue
-                        if end_date and pag_date and pag_date > end_date:
-                            continue
-
-                        if amt > 0 or tipo == "estorno":
-                            # Apenas estornos são subtraídos (indenização é pagamento do cliente)
-                            effective_amt = -abs(amt) if tipo == "estorno" else amt
-                            transactions.append({
-                                "order_id": order.id,
-                                "entry_id": pag.get("id"),
-                                "transaction_type": tipo,
-                                "amount": effective_amt,
-                                "payment_method": pm,
-                                "date": pag_date,
-                                "time": pag_time,
-                                "is_virtual": order.is_virtual,
-                                "client_name": client_name,
-                                "description": order.observations,
-                            })
-                            total_amount += effective_amt
-                else:
-                    # Fallback: use order_date as the payment date
-                    fallback_date = str(order.order_date)
-                    # Filter by date
-                    if start_date and fallback_date < start_date:
-                        pass  # skip this transaction
-                    elif end_date and fallback_date > end_date:
-                        pass  # skip this transaction
-                    else:
-                        amt = Decimal(str(float(adv)))
-                        pm = order.payment_method or "NÃO INFORMADO"
-                        client_name = order.renter.name if order.renter else order.client_name
-                        transactions.append({
-                            "order_id": order.id,
-                            "transaction_type": "sinal",
-                            "amount": amt,
-                            "payment_method": pm,
-                            "date": order.order_date,
-                            "time": None,
-                            "is_virtual": order.is_virtual,
-                            "client_name": client_name,
-                            "description": order.observations,
-                        })
-                        total_amount += amt
-
-            # Fallback for legacy orders: remaining_payment without payment_details entry
-            # Check if order is FINALIZADO and has remaining_payment not in payment_details
-            if (
-                order.service_order_phase
-                and order.service_order_phase.name == "FINALIZADO"
-            ):
-                try:
-                    rem = (
-                        order.remaining_payment
-                        if order.remaining_payment is not None
-                        else 0
-                    )
-                except Exception:
-                    rem = 0
-
-                if rem and float(rem) > 0:
-                    # Check if remaining payment is already in payment_details
-                    has_restante_in_details = False
-                    if order.payment_details and isinstance(order.payment_details, list):
-                        has_restante_in_details = any(
-                            pag.get("tipo") == "restante" for pag in order.payment_details
-                        )
-
-                    if not has_restante_in_details:
-                        # Use data_devolvido or order_date as fallback
-                        rem_date = str(order.data_devolvido or order.order_date)
-                        # Filter by date
-                        if start_date and rem_date < start_date:
-                            pass  # skip
-                        elif end_date and rem_date > end_date:
-                            pass  # skip
-                        else:
-                            amt = Decimal(str(float(rem)))
-                            pm = order.payment_method or "NÃO INFORMADO"
-                            client_name = order.renter.name if order.renter else None
-                            transactions.append(
-                                {
-                                    "order_id": order.id,
-                                    "transaction_type": "restante",
-                                    "amount": amt,
-                                    "payment_method": pm,
-                                    "date": order.data_devolvido or order.order_date,
-                                    "time": None,
-                                    "is_virtual": order.is_virtual,
-                                    "client_name": client_name,
-                                    "description": order.observations,
-                                }
-                            )
-                            total_amount += amt
-
-        # build totals_by_method (sobre TODAS as transações, não paginado)
-        totals_by_method = {}
-        for t in transactions:
-            key = t.get("payment_method") or "NÃO INFORMADO"
-            if key not in totals_by_method:
-                totals_by_method[key] = Decimal("0")
-            totals_by_method[key] += Decimal(str(t.get("amount")))
-
-        # Sort transactions by date and time (most recent first).
-        # Some "date" values are strings (from payment_details), others are
-        # date/datetime objects (fallback to order_date / data_devolvido).
-        # Coerce everything to string to avoid TypeError on mixed-type compare.
+        # Mais recente primeiro; linha sem hora fica depois das com hora do mesmo dia.
         def _sort_key(t):
-            d = t.get("date")
-            tm = t.get("time")
-            return (str(d) if d is not None else "", str(tm) if tm is not None else "")
+            return (t["date"] or "", t["time"] or "")
 
         transactions.sort(key=_sort_key, reverse=True)
 
@@ -3989,6 +3908,11 @@ class ServiceOrderFinanceSummaryAPIView(APIView):
             "total_amount": total_amount,
             "transactions": paginated_transactions,
             "totals_by_method": totals_by_method,
+            "applied_filters": {
+                "start_date": start_date,
+                "end_date": end_date,
+                "payment_method": method_filter,
+            },
         }
 
         return Response(summary)
@@ -4023,16 +3947,27 @@ class ServiceOrderRefundAPIView(APIView):
                 )
 
             refund_amount = Decimal(str(amount))
+            try:
+                parcelas = parse_parcelas(request.data.get("parcelas"))
+            except PaymentLedgerError as error:
+                return Response({"error": str(error)}, status=status.HTTP_400_BAD_REQUEST)
+            if data_pagamento not in (None, "") and not is_readable_payment_date(data_pagamento):
+                return Response(
+                    {"error": PAYMENT_DATE_ERROR}, status=status.HTTP_400_BAD_REQUEST
+                )
 
-            current_details = service_order.payment_details or []
-            current_details.append(build_payment_entry(
+            entry = build_payment_entry(
                 float(refund_amount),
                 forma_pagamento,
                 "estorno",
                 data=data_pagamento,
                 motivo=motivo,
-            ))
-            service_order.payment_details = current_details
+                parcelas=parcelas,
+            )
+            service_order.payment_details = (service_order.payment_details or []) + [entry]
+            service_order.payment_method = append_methods(
+                service_order.payment_method, [entry]
+            )
             service_order.advance_payment = (
                 service_order.advance_payment or Decimal("0")
             ) - refund_amount
@@ -4071,10 +4006,10 @@ class ServiceOrderAddPaymentAPIView(APIView):
                     status=status.HTTP_400_BAD_REQUEST,
                 )
 
-            current_details = service_order.payment_details or []
             total_added = Decimal("0")
-            formas = []
+            new_entries = []
 
+            # Valida tudo antes de gravar: um item ruim não deixa metade lançada.
             for pag in payments:
                 amount = pag.get("amount")
                 forma = pag.get("forma_pagamento", "")
@@ -4085,32 +4020,38 @@ class ServiceOrderAddPaymentAPIView(APIView):
                         {"error": "Cada pagamento deve ter valor maior que zero."},
                         status=status.HTTP_400_BAD_REQUEST,
                     )
+                try:
+                    parcelas = parse_parcelas(pag.get("parcelas"))
+                except PaymentLedgerError as error:
+                    return Response(
+                        {"error": str(error)}, status=status.HTTP_400_BAD_REQUEST
+                    )
+                if data_pagamento not in (None, "") and not is_readable_payment_date(
+                    data_pagamento
+                ):
+                    return Response(
+                        {"error": PAYMENT_DATE_ERROR}, status=status.HTTP_400_BAD_REQUEST
+                    )
 
                 pag_amount = Decimal(str(amount))
                 total_added += pag_amount
-
-                current_details.append(build_payment_entry(
+                new_entries.append(build_payment_entry(
                     float(pag_amount),
                     forma,
                     "parcial",
                     data=data_pagamento,
+                    parcelas=parcelas,
                 ))
-                if forma and forma not in formas:
-                    formas.append(forma)
 
-            service_order.payment_details = current_details
+            service_order.payment_details = (
+                service_order.payment_details or []
+            ) + new_entries
             service_order.advance_payment = (
                 service_order.advance_payment or Decimal("0")
             ) + total_added
-
-            # Atualizar payment_method
-            if formas:
-                existing_methods = service_order.payment_method or ""
-                new_methods = ", ".join(formas)
-                if existing_methods:
-                    service_order.payment_method = f"{existing_methods}, {new_methods}"
-                else:
-                    service_order.payment_method = new_methods
+            service_order.payment_method = append_methods(
+                service_order.payment_method, new_entries
+            )
 
             service_order.save()
 
@@ -4162,13 +4103,22 @@ class ServiceOrderPaymentEntryAPIView(APIView):
     def _persist(self, service_order, details):
         service_order.payment_details = details
         service_order.advance_payment = recompute_advance_payment(details)
-        formas = []
-        for entry in details:
-            forma = entry.get("forma_pagamento")
-            if forma and forma not in formas:
-                formas.append(forma)
-        service_order.payment_method = ", ".join(formas) if formas else None
+        service_order.payment_method = payment_methods_string(details)
         service_order.save()
+
+    @staticmethod
+    def _patched_data(entry, raw):
+        """Nova data do lançamento; None quando não muda.
+
+        O diálogo de edição só tem campo de data: reenviar o mesmo dia mantém a
+        hora gravada, em vez de jogar o pagamento para meia-noite.
+        """
+        stored_day, _ = entry_local_date_time(entry)
+        new_value = normalize_payment_timestamp(raw)
+        new_day, new_time = entry_local_date_time({"data": new_value})
+        if new_time is None and new_day == stored_day:
+            return None
+        return new_value
 
     def patch(self, request, order_id, entry_id):
         block = self._require_admin(request)
@@ -4195,15 +4145,34 @@ class ServiceOrderPaymentEntryAPIView(APIView):
                     {"error": "Valor deve ser maior que zero."},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
+        try:
+            parcelas = parse_parcelas(request.data.get("parcelas"))
+        except PaymentLedgerError as error:
+            return Response({"error": str(error)}, status=status.HTTP_400_BAD_REQUEST)
+        # Sem "data" (ou vazia) a data gravada fica: o PATCH não inventa "agora".
+        new_data = request.data.get("data")
+        if new_data not in (None, "") and not is_readable_payment_date(new_data):
+            return Response({"error": PAYMENT_DATE_ERROR}, status=status.HTTP_400_BAD_REQUEST)
+
+        if "amount" in request.data:
             entry["amount"] = float(amt)
         if "forma_pagamento" in request.data:
-            entry["forma_pagamento"] = request.data["forma_pagamento"]
+            method = normalize_payment_method(request.data["forma_pagamento"])
+            if method != normalize_payment_method(entry.get("forma_pagamento")):
+                # Editado à mão: a volta da migração não deve desfazer esta escolha.
+                entry.pop("forma_original", None)
+            entry["forma_pagamento"] = method
+        if normalize_payment_method(entry.get("forma_pagamento")) != "credito":
+            entry.pop("parcelas", None)
+        elif parcelas:
+            entry["parcelas"] = parcelas
         if "tipo" in request.data:
             entry["tipo"] = request.data["tipo"]
-        if "data" in request.data:
-            new_data = request.data["data"]
-            normalized = build_payment_entry(0, "", "tmp", data=new_data)["data"]
-            entry["data"] = normalized
+        if new_data not in (None, ""):
+            patched = self._patched_data(entry, new_data)
+            if patched is not None:
+                entry["data"] = patched
+                entry.pop("data_original", None)
         if "motivo" in request.data:
             entry["motivo"] = request.data["motivo"]
 

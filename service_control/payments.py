@@ -80,34 +80,124 @@ def payment_methods_string(payment_details):
     return ", ".join(methods) if methods else None
 
 
-def build_payment_entry(amount, forma_pagamento, tipo, data=None, motivo=None, parcelas=None):
-    """Build a payment_details entry with a stable UUID id and normalized timestamp.
+def canonical_methods_string(raw):
+    """ "PIX, pix, Crédito" -> "pix, credito"; None quando não sobra forma."""
+    methods = []
+    for method in _method_list(raw):
+        if method not in methods:
+            methods.append(method)
+    return ", ".join(methods) if methods else None
 
-    `data` accepts date, datetime, or ISO-format string; None defaults to now.
-    Date-only inputs are anchored at 12:00 UTC so the day is unambiguous in any timezone.
+
+def append_methods(existing, new_entries):
+    """payment_method depois de lançar `new_entries`: o que já havia + as formas novas.
+
+    Parte do texto existente pode vir de OS sem livro (pagamento antigo que só
+    ficou no texto); por isso soma em vez de recalcular só pelo livro.
+    """
+    new_methods = payment_methods_string(new_entries) or ""
+    return canonical_methods_string(f"{existing or ''}, {new_methods}")
+
+
+NOT_INFORMED = "nao_informado"
+
+_METHOD_LABELS = {
+    "pix": "PIX",
+    "dinheiro": "Dinheiro",
+    "credito": "Crédito",
+    "debito": "Débito",
+    "transferencia": "Transferência",
+    "link": "Link de pagamento",
+    "voucher": "Voucher",
+    NOT_INFORMED: "Não informado",
+}
+
+
+def payment_method_label(key):
+    """Nome da forma para a tela; forma fora da lista mostra o próprio slug legível."""
+    if key in _METHOD_LABELS:
+        return _METHOD_LABELS[key]
+    text = str(key or "").replace("_", " ").strip()
+    return text.capitalize() if text else _METHOD_LABELS[NOT_INFORMED]
+
+
+MAX_PARCELAS = 24
+PARCELAS_ERROR = f"Parcelas deve ser um número inteiro entre 1 e {MAX_PARCELAS}."
+
+
+def parse_parcelas(raw):
+    """Parcelas digitadas: None quando vazio; PaymentLedgerError fora de 1..24."""
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, bool) or (isinstance(raw, float) and not raw.is_integer()):
+        raise PaymentLedgerError(PARCELAS_ERROR)
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        raise PaymentLedgerError(PARCELAS_ERROR) from None
+    if not 1 <= value <= MAX_PARCELAS:
+        raise PaymentLedgerError(PARCELAS_ERROR)
+    return value
+
+
+def _local_iso(value):
+    return value.astimezone(SAO_PAULO).isoformat(timespec="seconds")
+
+
+def _local_midnight_iso(day):
+    # combine com o fuso (e não "-03:00" fixo) acerta o horário de verão antigo.
+    return datetime.combine(day, time.min, tzinfo=SAO_PAULO).isoformat(timespec="seconds")
+
+
+def normalize_payment_timestamp(value):
+    """Data de um lançamento como ISO com o fuso de São Paulo.
+
+    Mesma regra na gravação e na migração do histórico, para que um lançamento
+    caia no mesmo dia do caixa onde quer que seja lido:
+
+    - meio-dia UTC (marcador antigo de "só a data") e data pura viram meia-noite
+      local, que os leitores entendem como "sem hora";
+    - com fuso: convertida para São Paulo;
+    - sem fuso: já é o relógio de São Paulo, só ganha o fuso;
+    - vazia: agora, no relógio de São Paulo;
+    - texto ilegível fica como está: o histórico não pode perder o que foi escrito.
+    """
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return _local_iso(timezone.localtime(timezone.now(), SAO_PAULO))
+    if isinstance(value, datetime):
+        parsed, date_only = value, False
+    elif hasattr(value, "isoformat"):
+        return _local_midnight_iso(value)
+    else:
+        parsed, date_only = _parse_entry_datetime(str(value))
+        if parsed is None:
+            return value
+    if date_only:
+        return _local_midnight_iso(parsed.date())
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=SAO_PAULO).isoformat(timespec="seconds")
+    if parsed.utcoffset().total_seconds() == 0 and parsed.time() == time(12, 0):
+        return _local_midnight_iso(parsed.date())
+    return _local_iso(parsed)
+
+
+def build_payment_entry(amount, forma_pagamento, tipo, data=None, motivo=None, parcelas=None):
+    """Lançamento novo: id estável, forma canônica e data no fuso de São Paulo.
+
+    `data` aceita date, datetime ou texto ISO; vazia é agora (normalize_payment_timestamp).
     `parcelas` só é guardado para crédito: nas outras formas não há parcelamento.
     """
-    if data is None:
-        ts = timezone.now().isoformat()
-    elif isinstance(data, str):
-        ts = data
-    elif hasattr(data, "isoformat"):
-        if hasattr(data, "hour"):
-            ts = data.isoformat()
-        else:
-            ts = f"{data.isoformat()}T12:00:00+00:00"
-    else:
-        ts = str(data)
+    method = normalize_payment_method(forma_pagamento)
     entry = {
         "id": str(uuid.uuid4()),
         "amount": float(amount),
-        "forma_pagamento": forma_pagamento,
+        "forma_pagamento": method,
         "tipo": tipo,
-        "data": ts,
+        "data": normalize_payment_timestamp(data),
     }
     if motivo:
         entry["motivo"] = motivo
-    if parcelas and normalize_payment_method(forma_pagamento) == "credito":
+    if parcelas and method == "credito":
         entry["parcelas"] = int(parcelas)
     return entry
 
@@ -381,6 +471,9 @@ def reconcile_sinal_entries(existing, incoming):
                 "pagamento com voucher."
             )
         entry["amount"] = float(item["amount"])
+        if normalize_payment_method(entry.get("forma_pagamento")) != item["method"]:
+            # Trocada pelo atendente: desfazer a migração não pode trazer a antiga.
+            entry.pop("forma_original", None)
         entry["forma_pagamento"] = item["method"]
         if item["method"] != "credito":
             entry.pop("parcelas", None)
@@ -416,12 +509,16 @@ LEGACY_FORM_SINAL_ERROR = (
 )
 
 
-def _method_set(raw):
-    """Formas citadas num texto como "pix, credito", em chaves canônicas."""
+def _method_list(raw):
+    """Formas citadas num texto como "pix, credito", em chaves canônicas e em ordem."""
     if raw is None:
-        return frozenset()
+        return []
     parts = (normalize_payment_method(part) for part in str(raw).split(","))
-    return frozenset(part for part in parts if part)
+    return [part for part in parts if part]
+
+
+def _method_set(raw):
+    return frozenset(_method_list(raw))
 
 
 def _ledger_entries(payment_details):
@@ -502,3 +599,100 @@ def reconcile_form_sinal(existing, incoming, advance_payment=None, payment_metho
     if ambiguous and _cash_sinal_amounts(result) != _cash_sinal_amounts(ledger):
         raise PaymentLedgerError(LEGACY_FORM_SINAL_ERROR)
     return result
+
+
+def _entry_amount(raw):
+    """Valor como o Financeiro sempre leu (Decimal do texto); None se não é número."""
+    if isinstance(raw, bool):
+        return None
+    try:
+        amount = Decimal(str(raw if raw is not None else 0))
+    except (InvalidOperation, ValueError):
+        return None
+    return amount if amount.is_finite() else None
+
+
+def _iso_day(value):
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        if timezone.is_aware(value):
+            value = value.astimezone(SAO_PAULO)
+        return value.date().isoformat()
+    return value.isoformat() if hasattr(value, "isoformat") else str(value)[:10]
+
+
+def _legacy_method(order):
+    # OS sem livro só guarda o texto "pix, credito": não dá para repartir o valor,
+    # então a linha fica com a primeira forma registrada.
+    methods = _method_list(order.payment_method)
+    return methods[0] if methods else NOT_INFORMED
+
+
+def iter_transactions(order):
+    """Cada entrada de dinheiro da OS, uma vez, como o caixa a enxerga.
+
+    Leitor único do livro para Financeiro, Planilha e Dashboard: forma canônica
+    (nao_informado quando vazia), estorno negativo, data e hora no relógio de São
+    Paulo (hora None quando o lançamento só tem a data) e entry_id em toda linha
+    que vem do livro. OS antigas sem livro geram a linha de sinal pelo valor pago
+    e, se FINALIZADO, a de restante pelo valor restante; essas não têm entry_id.
+    """
+    details = order.payment_details
+    has_ledger = isinstance(details, list) and bool(details)
+    order_day = _iso_day(order.order_date)
+
+    if has_ledger:
+        for entry in details:
+            if not isinstance(entry, dict):
+                continue
+            amount = _entry_amount(entry.get("amount"))
+            tipo = entry.get("tipo", "sinal")
+            if amount is None or (amount <= 0 and tipo != "estorno"):
+                continue
+            day, hour = entry_local_date_time(entry)
+            if day is None:
+                day, hour = order_day, None
+            yield {
+                "entry_id": entry.get("id"),
+                "tipo": tipo,
+                # Só o estorno sai do caixa; indenização é dinheiro do cliente.
+                "amount": -abs(amount) if tipo == "estorno" else amount,
+                "method": normalize_payment_method(entry.get("forma_pagamento"))
+                or NOT_INFORMED,
+                "parcelas": entry.get("parcelas") or None,
+                "date": day,
+                "time": hour,
+            }
+    else:
+        paid = _entry_amount(order.advance_payment)
+        if paid is not None and paid > 0:
+            yield {
+                "entry_id": None,
+                "tipo": "sinal",
+                "amount": paid,
+                "method": _legacy_method(order),
+                "parcelas": None,
+                "date": order_day,
+                "time": None,
+            }
+
+    phase = getattr(order, "service_order_phase", None)
+    if phase is None or phase.name != "FINALIZADO":
+        return
+    remaining = _entry_amount(order.remaining_payment)
+    if remaining is None or remaining <= 0:
+        return
+    if has_ledger and any(
+        isinstance(entry, dict) and entry.get("tipo") == "restante" for entry in details
+    ):
+        return
+    yield {
+        "entry_id": None,
+        "tipo": "restante",
+        "amount": remaining,
+        "method": _legacy_method(order),
+        "parcelas": None,
+        "date": _iso_day(order.data_devolvido) or order_day,
+        "time": None,
+    }

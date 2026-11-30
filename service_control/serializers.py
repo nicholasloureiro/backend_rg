@@ -17,7 +17,7 @@ from .models import (
     ServiceOrderPhase,
 )
 from .order_items import ACCESSORY_TEXT_LIMITS, ITEM_TEXT_LIMITS, MAX_CONJUNTO
-from .payments import is_readable_payment_date
+from .payments import MAX_PARCELAS, is_readable_payment_date
 
 # LANGUAGE_CODE do projeto é en-us; as mensagens que chegam ao atendente vão em pt-BR.
 TEXT_ERRORS = {
@@ -250,10 +250,22 @@ class ServiceOrderRefuseSerializer(serializers.Serializer):
     )
 
 
+def _parcelas_field():
+    return serializers.IntegerField(
+        required=False,
+        allow_null=True,
+        min_value=1,
+        max_value=MAX_PARCELAS,
+        error_messages=INTEGER_ERRORS,
+        help_text="Número de parcelas (guardado só para crédito)",
+    )
+
+
 class PaymentFormItemSerializer(serializers.Serializer):
     """Item de forma de pagamento"""
     amount = serializers.DecimalField(max_digits=10, decimal_places=2, help_text="Valor do pagamento")
     forma_pagamento = serializers.CharField(max_length=50, help_text="Forma de pagamento")
+    parcelas = _parcelas_field()
 
 
 class ServiceOrderMarkRetrievedSerializer(serializers.Serializer):
@@ -276,6 +288,7 @@ class VirtualPaymentItemSerializer(serializers.Serializer):
     amount = serializers.DecimalField(max_digits=10, decimal_places=2, help_text="Valor do pagamento")
     forma_pagamento = serializers.CharField(max_length=50, help_text="Forma de pagamento")
     data = serializers.DateTimeField(required=False, allow_null=True, help_text="Data do pagamento")
+    parcelas = _parcelas_field()
 
 
 class VirtualServiceOrderCreateSerializer(serializers.Serializer):
@@ -740,10 +753,23 @@ class ServiceOrderFinanceTransactionSerializer(serializers.Serializer):
         help_text="Tipo da transação (sinal/restante/indenizacao)")
     amount = serializers.DecimalField(
         max_digits=10, decimal_places=2, help_text="Valor da transação")
+    entry_id = serializers.CharField(
+        allow_null=True, required=False,
+        help_text="Id do lançamento no livro (nulo nas linhas de OS antigas sem livro)")
     payment_method = serializers.CharField(
-        allow_null=True, required=False, help_text="Forma de pagamento")
-    date = serializers.DateField(allow_null=True, required=False, help_text="Data da transação")
-    time = serializers.TimeField(allow_null=True, required=False, help_text="Hora da transação")
+        allow_null=True, required=False,
+        help_text="Forma de pagamento canônica (pix, credito...; nao_informado quando vazia)")
+    payment_method_label = serializers.CharField(
+        required=False, help_text="Nome da forma para exibir (ex.: Crédito)")
+    parcelas = serializers.IntegerField(
+        allow_null=True, required=False, help_text="Parcelas (só crédito)")
+    date = serializers.DateField(
+        allow_null=True, required=False, help_text="Data do pagamento em São Paulo")
+    time = serializers.TimeField(
+        allow_null=True, required=False,
+        help_text="Hora do pagamento em São Paulo; nula quando só há a data")
+    phase = serializers.CharField(
+        allow_null=True, required=False, help_text="Fase atual da OS (nula em OS virtual)")
     is_virtual = serializers.BooleanField(
         required=False, default=False, help_text="Indica se a transação é de uma OS virtual")
     client_name = serializers.CharField(allow_null=True, required=False, help_text="Nome do cliente")
@@ -761,7 +787,13 @@ class ServiceOrderFinanceSummarySerializer(serializers.Serializer):
     transactions = ServiceOrderFinanceTransactionSerializer(many=True, help_text="Lista de transações da página atual")
     totals_by_method = serializers.DictField(
         child=serializers.DecimalField(max_digits=14, decimal_places=2),
-        help_text="Totais agrupados por forma de pagamento (de TODAS as transações)",
+        help_text=(
+            "Totais por forma canônica de TODAS as transações do período, "
+            "ignorando o filtro payment_method"
+        ),
+    )
+    applied_filters = serializers.DictField(
+        help_text="Filtros aplicados: start_date, end_date e payment_method (lista canônica)",
     )
 
 

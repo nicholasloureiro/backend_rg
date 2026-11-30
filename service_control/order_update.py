@@ -11,7 +11,9 @@ from accounts.models import Person
 
 from .models import Event, ServiceOrder
 from .payments import (
+    MAX_PARCELAS,
     PaymentLedgerError,
+    canonical_methods_string,
     is_readable_payment_date,
     payment_methods_string,
     recompute_advance_payment,
@@ -24,7 +26,6 @@ PARTNERSHIP_TYPES = tuple(
     key for key, _ in ServiceOrder._meta.get_field("partnership_type").choices
 )
 DEFAULT_PARTNERSHIP_TYPE = "PARCERIA"
-MAX_PARCELAS = 24
 
 
 class OrderUpdateError(Exception):
@@ -159,13 +160,16 @@ def sync_paid_from_ledger(order, legacy_sinal_total=None, fallback_method=None):
     if _ledger_has_entries(order):
         order.advance_payment = recompute_advance_payment(order.payment_details)
         order.payment_method = (
-            payment_methods_string(order.payment_details) or order.payment_method
+            payment_methods_string(order.payment_details)
+            or canonical_methods_string(order.payment_method)
         )
         return
     if legacy_sinal_total is not None:
         order.advance_payment = Decimal(str(legacy_sinal_total))
     if fallback_method:
-        order.payment_method = fallback_method
+        order.payment_method = (
+            canonical_methods_string(fallback_method) or order.payment_method
+        )
 
 
 def apply_payment_strict(order, pagamento):

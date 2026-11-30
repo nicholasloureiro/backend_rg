@@ -272,8 +272,9 @@ class TestFinanceiroPreservaValores:
         n, resp = queries_de(admin_client, self.URL)
         assert resp.data["total_amount"] == Decimal("680")
         assert resp.data["total_transactions"] == 9
+        # Chaves canônicas: "PIX" gravado e "pix" digitado somam na mesma forma.
         assert resp.data["totals_by_method"] == {
-            "PIX": Decimal("665"), "DINHEIRO": Decimal("-30"), "CREDITO": Decimal("45"),
+            "pix": Decimal("665"), "dinheiro": Decimal("-30"), "credito": Decimal("45"),
         }
         por_os = {}
         for t in resp.data["transactions"]:

@@ -7,15 +7,24 @@ Then entries that are still there keep their id and date, new ones are
      appended, removed ones leave, and nothing that is not a sinal is touched
 """
 from datetime import date, datetime
+from decimal import Decimal
+from types import SimpleNamespace
+from unittest import mock
+from zoneinfo import ZoneInfo
 
 import pytest
 
 from service_control.payments import (
     PaymentLedgerError,
     build_payment_entry,
+    canonical_methods_string,
     entry_local_date_time,
+    iter_transactions,
     move_sinal_entries_to_date,
     normalize_payment_method,
+    normalize_payment_timestamp,
+    parse_parcelas,
+    payment_method_label,
     payment_methods_string,
     recompute_advance_payment,
     reconcile_form_sinal,
@@ -373,6 +382,161 @@ class TestMoveSinalEntriesToDate:
         assert move_sinal_entries_to_date(None, date(2026, 3, 10), date(2026, 3, 20)) == 0
         assert move_sinal_entries_to_date([], date(2026, 3, 10), date(2026, 3, 20)) == 0
 
-    def test_datetime_object_in_build_is_untouched(self):
+    def test_naive_datetime_in_build_is_sao_paulo_wall_clock(self):
+        # Antes ficava sem fuso; agora o lançamento novo sempre leva o de São Paulo.
         entry = build_payment_entry(1, "pix", "sinal", data=datetime(2026, 3, 10, 9, 0))
-        assert entry["data"] == "2026-03-10T09:00:00"
+        assert entry["data"] == "2026-03-10T09:00:00-03:00"
+
+
+# 23:30 em São Paulo já é 02:30 do dia seguinte em UTC: é a hora em que o
+# lançamento "mudava de dia" no caixa.
+LATE_NIGHT_UTC = datetime(2026, 3, 11, 2, 30, tzinfo=ZoneInfo("UTC"))
+
+
+class TestNormalizePaymentTimestamp:
+    @pytest.mark.parametrize("raw, expected", [
+        # meio-dia UTC era o marcador de "só a data": vira meia-noite local
+        ("2026-03-10T12:00:00+00:00", "2026-03-10T00:00:00-03:00"),
+        # com fuso: convertido para São Paulo
+        ("2026-03-11T01:00:00+00:00", "2026-03-10T22:00:00-03:00"),
+        ("2026-03-10T21:34:06.123456+00:00", "2026-03-10T18:34:06-03:00"),
+        ("2026-03-10T09:00:00Z", "2026-03-10T06:00:00-03:00"),
+        ("2026-03-10T09:00:00-03:00", "2026-03-10T09:00:00-03:00"),
+        # sem fuso: já é o relógio de São Paulo
+        ("2026-03-10T14:30:00", "2026-03-10T14:30:00-03:00"),
+        # só a data
+        ("2026-03-10", "2026-03-10T00:00:00-03:00"),
+        (date(2026, 3, 10), "2026-03-10T00:00:00-03:00"),
+        (datetime(2026, 3, 10, 9, 0), "2026-03-10T09:00:00-03:00"),
+        (datetime(2026, 3, 10, 15, 0, tzinfo=ZoneInfo("UTC")), "2026-03-10T12:00:00-03:00"),
+        # horário de verão antigo: o fuso de São Paulo da época, não -03:00 fixo
+        ("2018-01-10", "2018-01-10T00:00:00-02:00"),
+    ])
+    def test_rules_table(self, raw, expected):
+        assert normalize_payment_timestamp(raw) == expected
+
+    def test_already_normalized_is_stable(self):
+        once = normalize_payment_timestamp("2026-03-11T01:00:00+00:00")
+        assert normalize_payment_timestamp(once) == once
+
+    @pytest.mark.parametrize("raw", ["ontem", "2026-13-45"])
+    def test_unreadable_text_is_kept(self, raw):
+        # O livro antigo não pode perder o que estava escrito.
+        assert normalize_payment_timestamp(raw) == raw
+
+    def test_none_is_now_in_sao_paulo(self):
+        with mock.patch("django.utils.timezone.now", return_value=LATE_NIGHT_UTC):
+            assert normalize_payment_timestamp(None) == "2026-03-10T23:30:00-03:00"
+            assert normalize_payment_timestamp("") == "2026-03-10T23:30:00-03:00"
+
+    def test_new_entry_at_2330_stays_on_the_local_day(self):
+        with mock.patch("django.utils.timezone.now", return_value=LATE_NIGHT_UTC):
+            entry = build_payment_entry(50, "PIX", "parcial")
+        assert entry["data"] == "2026-03-10T23:30:00-03:00"
+        assert entry_local_date_time(entry) == ("2026-03-10", "23:30:00")
+
+
+class TestBuildPaymentEntryCanonical:
+    @pytest.mark.parametrize("raw, expected", [
+        ("PIX", "pix"), ("Cartão de Crédito", "credito"), ("DÉBITO", "debito"), ("", ""),
+    ])
+    def test_forma_is_stored_canonical(self, raw, expected):
+        assert build_payment_entry(10, raw, "sinal")["forma_pagamento"] == expected
+
+
+class TestParcelas:
+    @pytest.mark.parametrize("raw, expected", [
+        (None, None), ("", None), (1, 1), ("3", 3), (24, 24),
+    ])
+    def test_valid(self, raw, expected):
+        assert parse_parcelas(raw) == expected
+
+    @pytest.mark.parametrize("raw", [0, 25, -1, "dez", 2.5, True])
+    def test_invalid_is_refused_in_portuguese(self, raw):
+        with pytest.raises(PaymentLedgerError) as error:
+            parse_parcelas(raw)
+        assert "parcelas" in str(error.value).lower()
+
+
+class TestMethodHelpers:
+    def test_canonical_methods_string(self):
+        assert canonical_methods_string("PIX, pix, Crédito") == "pix, credito"
+        assert canonical_methods_string("") is None
+        assert canonical_methods_string(None) is None
+
+    @pytest.mark.parametrize("key, label", [
+        ("pix", "PIX"),
+        ("dinheiro", "Dinheiro"),
+        ("credito", "Crédito"),
+        ("debito", "Débito"),
+        ("transferencia", "Transferência"),
+        ("link", "Link de pagamento"),
+        ("voucher", "Voucher"),
+        ("nao_informado", "Não informado"),
+        ("boleto_bancario", "Boleto bancario"),
+    ])
+    def test_label(self, key, label):
+        assert payment_method_label(key) == label
+
+
+class TestIterTransactions:
+    def _order(self, **kw):
+        defaults = {
+            "id": 7,
+            "order_date": date(2026, 1, 5),
+            "advance_payment": None,
+            "remaining_payment": None,
+            "payment_details": None,
+            "payment_method": None,
+            "data_devolvido": None,
+            "service_order_phase": None,
+        }
+        defaults.update(kw)
+        return SimpleNamespace(**defaults)
+
+    def test_ledger_entries_are_canonical_signed_and_local(self):
+        order = self._order(payment_details=[
+            {"id": "a", "amount": 100.0, "forma_pagamento": "PIX", "tipo": "sinal",
+             "data": "2026-01-06T01:00:00+00:00"},
+            {"id": "b", "amount": 30.0, "forma_pagamento": "Crédito", "tipo": "estorno",
+             "data": "2026-01-07T12:00:00+00:00", "parcelas": 3},
+            {"id": "c", "amount": 0, "forma_pagamento": "pix", "tipo": "parcial"},
+            {"id": "d", "amount": 20.0, "forma_pagamento": "", "tipo": "indenizacao"},
+            "lixo",
+        ])
+        rows = list(iter_transactions(order))
+        assert [(r["entry_id"], r["tipo"], r["amount"], r["method"], r["date"], r["time"])
+                for r in rows] == [
+            ("a", "sinal", Decimal("100.0"), "pix", "2026-01-05", "22:00:00"),
+            ("b", "estorno", Decimal("-30.0"), "credito", "2026-01-07", None),
+            ("d", "indenizacao", Decimal("20.0"), "nao_informado", "2026-01-05", None),
+        ]
+        assert rows[1]["parcelas"] == 3
+        assert rows[0]["parcelas"] is None
+
+    def test_legacy_sinal_without_ledger(self):
+        order = self._order(advance_payment=Decimal("45"), payment_method="CREDITO, PIX")
+        assert list(iter_transactions(order)) == [{
+            "entry_id": None, "tipo": "sinal", "amount": Decimal("45"), "method": "credito",
+            "parcelas": None, "date": "2026-01-05", "time": None,
+        }]
+
+    def test_legacy_restante_of_finished_order(self):
+        order = self._order(
+            advance_payment=Decimal("0"), remaining_payment=Decimal("70"), payment_method="PIX",
+            data_devolvido=datetime(2026, 1, 20, 1, 0, tzinfo=ZoneInfo("UTC")),
+            service_order_phase=SimpleNamespace(name="FINALIZADO"),
+        )
+        assert list(iter_transactions(order)) == [{
+            "entry_id": None, "tipo": "restante", "amount": Decimal("70"), "method": "pix",
+            "parcelas": None, "date": "2026-01-19", "time": None,
+        }]
+
+    def test_restante_in_ledger_skips_legacy_restante(self):
+        order = self._order(
+            remaining_payment=Decimal("70"),
+            service_order_phase=SimpleNamespace(name="FINALIZADO"),
+            payment_details=[{"id": "r", "amount": 70.0, "forma_pagamento": "pix",
+                              "tipo": "restante", "data": "2026-01-20"}],
+        )
+        assert [r["entry_id"] for r in iter_transactions(order)] == ["r"]

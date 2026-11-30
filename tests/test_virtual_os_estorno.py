@@ -45,7 +45,8 @@ class TestVirtualOSEstorno:
         ]
         assert len(estorno_entries) == 1
         assert estorno_entries[0]["amount"] == 100.0
-        assert estorno_entries[0]["forma_pagamento"] == "PIX"
+        # A forma é gravada canônica ("PIX" digitado vira "pix").
+        assert estorno_entries[0]["forma_pagamento"] == "pix"
 
         # advance_payment should be NEGATIVE so it subtracts from finance totals
         assert os.advance_payment == Decimal("-100.00")
