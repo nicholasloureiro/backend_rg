@@ -7,6 +7,16 @@ import uuid
 from datetime import date, timedelta
 from decimal import Decimal
 
+from .order_items import replace_order_items, serialize_order_items
+from .payments import build_payment_entry, recompute_advance_payment
+from .phases import (
+    CLOSED_PHASES,
+    IN_PROGRESS_PHASES,
+    ORDER_TAB_PHASES,
+    event_status,
+    orders_for_phase_tab,
+)
+
 logger = logging.getLogger(__name__)
 
 from django.db import models, transaction
@@ -23,7 +33,6 @@ from rest_framework.views import APIView
 
 from accounts.models import City, Person, PersonsAdresses, PersonsContacts, PersonType
 from accounts.utils import validate_cpf
-from products.models import TemporaryProduct
 
 from .models import (
     Event,
@@ -55,61 +64,11 @@ from .serializers import (
 from django.core.paginator import Paginator, EmptyPage
 
 
-def _build_payment_entry(amount, forma_pagamento, tipo, data=None, motivo=None):
-    """Build a payment_details entry with a stable UUID id and normalized timestamp.
+# Nomes antigos: seguem importáveis daqui para testes e chamadores existentes.
+_build_payment_entry = build_payment_entry
+_recompute_advance_payment = recompute_advance_payment
+_orders_for_phase_tab = orders_for_phase_tab
 
-    `data` accepts date, datetime, or ISO-format string; None defaults to now.
-    Date-only inputs are anchored at 12:00 UTC so the day is unambiguous in any timezone.
-    """
-    if data is None:
-        ts = timezone.now().isoformat()
-    elif isinstance(data, str):
-        ts = data
-    elif hasattr(data, "isoformat"):
-        if hasattr(data, "hour"):
-            ts = data.isoformat()
-        else:
-            ts = f"{data.isoformat()}T12:00:00+00:00"
-    else:
-        ts = str(data)
-    entry = {
-        "id": str(uuid.uuid4()),
-        "amount": float(amount),
-        "forma_pagamento": forma_pagamento,
-        "tipo": tipo,
-        "data": ts,
-    }
-    if motivo:
-        entry["motivo"] = motivo
-    return entry
-
-
-def _recompute_advance_payment(payment_details):
-    """Return the net advance_payment from payment_details, treating estorno as negative."""
-    if not isinstance(payment_details, list):
-        return Decimal("0")
-    total = Decimal("0")
-    for entry in payment_details:
-        if not isinstance(entry, dict):
-            continue
-        amt = Decimal(str(entry.get("amount", 0) or 0))
-        if entry.get("tipo") == "estorno":
-            total -= abs(amt)
-        else:
-            total += amt
-    return total
-
-
-# Fases das abas de /ordens; ATRASADO é derivada de AGUARDANDO_DEVOLUCAO.
-ORDER_TAB_PHASES = [
-    "PENDENTE",
-    "EM_PRODUCAO",
-    "AGUARDANDO_RETIRADA",
-    "AGUARDANDO_DEVOLUCAO",
-    "ATRASADO",
-    "RECUSADA",
-    "FINALIZADO",
-]
 MAX_PHASE_PAGE_SIZE = 200
 
 
@@ -152,31 +111,6 @@ def _sync_awaiting_pickup_late_flag(phase, today):
     orders.filter(esta_atrasada=True).exclude(id__in=late_ids).update(
         esta_atrasada=False, remaining_payment=_recalculated_remaining_payment()
     )
-
-
-def _orders_for_phase_tab(phase, today):
-    """OS não virtuais de uma aba: lista e contagem usam o mesmo filtro."""
-    orders = ServiceOrder.objects.filter(is_virtual=False)
-    if phase.name != "ATRASADO":
-        return orders.filter(service_order_phase=phase)
-
-    # Apenas ordens atrasadas na DEVOLUÇÃO (roupas não devolvidas)
-    awaiting_return = ServiceOrderPhase.objects.filter(
-        name="AGUARDANDO_DEVOLUCAO"
-    ).first()
-    return orders.filter(
-        models.Q(
-            service_order_phase=awaiting_return,
-            devolucao_date__lt=today,
-            data_devolvido__isnull=True,
-        )
-        | models.Q(
-            service_order_phase=awaiting_return,
-            data_devolvido__isnull=True,
-            event__event_date__lt=today,
-            event__isnull=False,
-        )
-    ).distinct()
 
 
 def _empty_order_client_data(order):
@@ -638,7 +572,7 @@ class ServiceOrderUpdateAPIView(APIView):
                                     if forma and amount_float > 0:
                                         if forma not in formas:
                                             formas.append(forma)
-                                        new_sinal_entries.append(_build_payment_entry(
+                                        new_sinal_entries.append(build_payment_entry(
                                             amount_float, forma, "sinal", data=pag.get("data"),
                                         ))
                                 if formas:
@@ -858,81 +792,15 @@ class ServiceOrderUpdateAPIView(APIView):
                                 created_by=request.user,
                             )
 
-            # Remover itens existentes (apenas se novos itens foram enviados)
-            has_new_items = (
-                ("ordem_servico" in data and "itens" in data["ordem_servico"])
-                or ("ordem_servico" in data and "acessorios" in data["ordem_servico"])
+            # Chave ausente (None) preserva os itens; lista vazia apaga.
+            os_items_data = data.get("ordem_servico", {})
+            replace_order_items(
+                service_order,
+                os_items_data.get("itens"),
+                os_items_data.get("acessorios"),
+                request.user,
+                strict=True,
             )
-            if has_new_items:
-                service_order.items.all().delete()
-
-            if "ordem_servico" in data and "itens" in data["ordem_servico"]:
-                for item in data["ordem_servico"]["itens"]:
-                    def clean_field(value):
-                        if value is None:
-                            return None
-                        if isinstance(value, str):
-                            return value.strip() if value.strip() else None
-                        return value
-
-                    temp_product = TemporaryProduct.objects.create(
-                        product_type=item["tipo"],
-                        size=clean_field(item.get("numero")),
-                        sleeve_length=clean_field(item.get("manga")),
-                        color=clean_field(item.get("cor")),
-                        brand=clean_field(item.get("marca")),
-                        description=clean_field(item.get("extras")),
-                        venda=item.get("venda", False),
-                        created_by=request.user,
-                    )
-
-                    # Campos específicos para calça
-                    if item["tipo"] == "calca":
-                        temp_product.waist_size = clean_field(item.get("cintura"))
-                        temp_product.leg_length = clean_field(item.get("perna"))
-                        temp_product.ajuste_cintura = clean_field(
-                            item.get("ajuste_cintura")
-                        )
-                        temp_product.ajuste_comprimento = clean_field(
-                            item.get("ajuste_comprimento")
-                        )
-                        temp_product.save()
-
-                    # Criar item da OS
-                    ServiceOrderItem.objects.create(
-                        service_order=service_order,
-                        temporary_product=temp_product,
-                        adjustment_needed=bool(clean_field(item.get("ajuste"))),
-                        adjustment_notes=clean_field(item.get("ajuste")),
-                        created_by=request.user,
-                    )
-
-            if "ordem_servico" in data and "acessorios" in data["ordem_servico"]:
-                for acessorio in data["ordem_servico"]["acessorios"]:
-                    def clean_field(value):
-                        if value is None:
-                            return None
-                        if isinstance(value, str):
-                            return value.strip() if value.strip() else None
-                        return value
-
-                    temp_product = TemporaryProduct.objects.create(
-                        product_type=acessorio["tipo"],
-                        size=clean_field(acessorio.get("numero")),
-                        color=clean_field(acessorio.get("cor")),
-                        brand=clean_field(acessorio.get("marca")),
-                        description=clean_field(acessorio.get("descricao")),
-                        extensor=acessorio.get("extensor", False),
-                        venda=acessorio.get("venda", False),
-                        created_by=request.user,
-                    )
-
-                    # Criar item da OS
-                    ServiceOrderItem.objects.create(
-                        service_order=service_order,
-                        temporary_product=temp_product,
-                        created_by=request.user,
-                    )
 
             service_order.save()
 
@@ -1080,7 +948,7 @@ class ServiceOrderUpdateAPIView(APIView):
                             if forma and amount:
                                 if forma not in formas:
                                     formas.append(forma)
-                                new_entries.append(_build_payment_entry(
+                                new_entries.append(build_payment_entry(
                                     float(amount), forma, "sinal", data=pag.get("data"),
                                 ))
                         if formas:
@@ -1101,65 +969,13 @@ class ServiceOrderUpdateAPIView(APIView):
                 service_order.partnership_type = os_data["partnership_type"]
 
             # Itens e acessórios (se enviados, substituir os existentes)
-            itens = os_data.get("itens", [])
-            acessorios = os_data.get("acessorios", [])
-            if itens or acessorios:
-                service_order.items.all().delete()
-
-                def clean_field(value):
-                    if value is None:
-                        return None
-                    if isinstance(value, str):
-                        return value.strip() if value.strip() else None
-                    return value
-
-                for item in itens:
-                    try:
-                        temp_product = TemporaryProduct.objects.create(
-                            product_type=item.get("tipo", ""),
-                            size=clean_field(item.get("numero")),
-                            sleeve_length=clean_field(item.get("manga")),
-                            color=clean_field(item.get("cor")),
-                            brand=clean_field(item.get("marca")),
-                            description=clean_field(item.get("extras")),
-                            venda=item.get("venda", False),
-                            created_by=request.user,
-                        )
-                        if item.get("tipo") == "calca":
-                            temp_product.waist_size = clean_field(item.get("cintura"))
-                            temp_product.leg_length = clean_field(item.get("perna"))
-                            temp_product.ajuste_cintura = clean_field(item.get("ajuste_cintura"))
-                            temp_product.ajuste_comprimento = clean_field(item.get("ajuste_comprimento"))
-                            temp_product.save()
-                        ServiceOrderItem.objects.create(
-                            service_order=service_order,
-                            temporary_product=temp_product,
-                            adjustment_needed=bool(clean_field(item.get("ajuste"))),
-                            adjustment_notes=clean_field(item.get("ajuste")),
-                            created_by=request.user,
-                        )
-                    except Exception:
-                        pass
-
-                for acessorio in acessorios:
-                    try:
-                        temp_product = TemporaryProduct.objects.create(
-                            product_type=acessorio.get("tipo", ""),
-                            size=clean_field(acessorio.get("numero")),
-                            color=clean_field(acessorio.get("cor")),
-                            brand=clean_field(acessorio.get("marca")),
-                            description=clean_field(acessorio.get("descricao")),
-                            extensor=acessorio.get("extensor", False),
-                            venda=acessorio.get("venda", False),
-                            created_by=request.user,
-                        )
-                        ServiceOrderItem.objects.create(
-                            service_order=service_order,
-                            temporary_product=temp_product,
-                            created_by=request.user,
-                        )
-                    except Exception:
-                        pass
+            replace_order_items(
+                service_order,
+                os_data.get("itens", []),
+                os_data.get("acessorios", []),
+                request.user,
+                strict=False,
+            )
 
             # Cliente (sem validação de CPF, sem merge)
             if service_order.renter:
@@ -1396,131 +1212,7 @@ class ServiceOrderDetailAPIView(APIView):
                 "event_name": order.event.name if order.event else None,
             }
 
-            # Processar itens da OS (mesma lógica do ServiceOrderListByPhaseAPIView)
-            itens = []
-            acessorios = []
-
-            for item in order.items.all():
-                # Determinar se é produto temporário ou produto real
-                temp_product = item.temporary_product
-                product = item.product
-
-                if temp_product:
-                    # Produto temporário
-                    if temp_product.product_type in [
-                        "paleto",
-                        "camisa",
-                        "calca",
-                        "colete",
-                    ]:
-                        # Item de roupa
-                        item_data = {
-                            "tipo": temp_product.product_type,
-                            "cor": temp_product.color or "",
-                            "extras": temp_product.extras
-                            or temp_product.description
-                            or "",
-                            "venda": temp_product.venda or False,
-                            "extensor": False,  # Extensor só para passante
-                        }
-
-                        # Campos específicos por tipo
-                        if temp_product.product_type in ["paleto", "camisa"]:
-                            item_data.update(
-                                {
-                                    "numero": temp_product.size or "",
-                                    "manga": temp_product.sleeve_length or "",
-                                    "marca": temp_product.brand or "",
-                                    "ajuste": item.adjustment_notes or "",
-                                }
-                            )
-                        elif temp_product.product_type == "calca":
-                            item_data.update(
-                                {
-                                    "numero": temp_product.size,
-                                    "cintura": temp_product.waist_size or "",
-                                    "perna": temp_product.leg_length or "",
-                                    "marca": temp_product.brand or "",
-                                    "ajuste_cintura": temp_product.ajuste_cintura or "",
-                                    "ajuste_comprimento": temp_product.ajuste_comprimento
-                                    or "",
-                                }
-                            )
-                        elif temp_product.product_type == "colete":
-                            item_data.update({"marca": temp_product.brand or ""})
-
-                        itens.append(item_data)
-                    else:
-                        # Acessório
-                        acessorio_data = {
-                            "tipo": temp_product.product_type,
-                            "numero": temp_product.size or "",
-                            "cor": temp_product.color or "",
-                            "descricao": temp_product.description or "",
-                            "marca": temp_product.brand or "",
-                            "extensor": temp_product.extensor or False,
-                            "venda": temp_product.venda or False,
-                        }
-                        acessorios.append(acessorio_data)
-
-                elif product:
-                    # Produto real do estoque
-                    if product.tipo.lower() in [
-                        "paleto",
-                        "camisa",
-                        "calça",
-                        "colete",
-                    ]:
-                        # Item de roupa
-                        item_data = {
-                            "tipo": product.tipo.lower(),
-                            "cor": product.cor or "",
-                            "extras": product.nome_produto or "",
-                            "venda": False,  # Produtos do estoque não são vendidos
-                            "extensor": False,
-                        }
-
-                        # Campos específicos por tipo
-                        if product.tipo.lower() in ["paleto", "camisa"]:
-                            item_data.update(
-                                {
-                                    "numero": (
-                                        str(product.tamanho) if product.tamanho else ""
-                                    ),
-                                    "manga": "",
-                                    "marca": product.marca or "",
-                                    "ajuste": item.adjustment_notes or "",
-                                }
-                            )
-                        elif product.tipo.lower() == "calça":
-                            item_data.update(
-                                {
-                                    "numero": (
-                                        str(product.tamanho) if product.tamanho else ""
-                                    ),
-                                    "cintura": "",
-                                    "perna": "",
-                                    "marca": product.marca or "",
-                                    "ajuste_cintura": "",
-                                    "ajuste_comprimento": "",
-                                }
-                            )
-                        elif product.tipo.lower() == "colete":
-                            item_data.update({"marca": product.marca or ""})
-
-                        itens.append(item_data)
-                    else:
-                        # Acessório
-                        acessorio_data = {
-                            "tipo": product.tipo.lower(),
-                            "numero": (str(product.tamanho) if product.tamanho else ""),
-                            "cor": product.cor or "",
-                            "descricao": product.nome_produto or "",
-                            "marca": product.marca or "",
-                            "extensor": False,  # Produtos do estoque não têm extensor
-                            "venda": False,
-                        }
-                        acessorios.append(acessorio_data)
+            itens, acessorios = serialize_order_items(order)
 
             # Dados da ordem de serviço no formato esperado pelo frontend
             ordem_servico_data = {
@@ -1960,7 +1652,7 @@ class ServiceOrderMarkRetrievedAPIView(APIView):
                 current_details = service_order.payment_details or []
                 formas_pagamento = []
                 for item in payment_forms:
-                    current_details.append(_build_payment_entry(
+                    current_details.append(build_payment_entry(
                         float(item["amount"]),
                         item["forma_pagamento"],
                         "restante",
@@ -2321,12 +2013,7 @@ class ServiceOrderDashboardAPIView(APIView):
     permission_classes = [IsAuthenticated]
 
     # Fases consideradas "fechadas/convertidas" (OS confirmadas)
-    FASES_FECHADAS = (
-        "EM_PRODUCAO",
-        "AGUARDANDO_RETIRADA",
-        "AGUARDANDO_DEVOLUCAO",
-        "FINALIZADO",
-    )
+    FASES_FECHADAS = CLOSED_PHASES
 
     def get(self, request):
         """Dashboard analítico completo com métricas de ordens de serviço"""
@@ -3223,96 +2910,21 @@ class ServiceOrderListByPhaseAPIView(APIView):
                     {"error": "Fase não encontrada"}, status=status.HTTP_404_NOT_FOUND
                 )
 
-            # Base queryset - exclui OSs virtuais
-            base_qs = ServiceOrder.objects.filter(is_virtual=False)
-
-            # Filtrar orders baseado na fase
-            if phase.name == "ATRASADO":
-                # Apenas ordens atrasadas na DEVOLUÇÃO (roupas não devolvidas)
-                aguardando_devolucao_phase = ServiceOrderPhase.objects.filter(
-                    name="AGUARDANDO_DEVOLUCAO"
-                ).first()
-
-                q_devolucao_atrasada = models.Q(
-                    service_order_phase=aguardando_devolucao_phase,
-                    devolucao_date__lt=today,
-                    data_devolvido__isnull=True,
+            # Mesmo filtro da V2 e da contagem por aba.
+            orders = (
+                orders_for_phase_tab(phase, today)
+                .select_related(
+                    "renter",
+                    "employee",
+                    "attendant",
+                    "renter__person_type",
+                    "event",
+                    "justification_reason",
                 )
-                q_evento_passado_devolucao = models.Q(
-                    service_order_phase=aguardando_devolucao_phase,
-                    data_devolvido__isnull=True,
-                    event__event_date__lt=today,
-                    event__isnull=False,
-                )
+                .prefetch_related("items__temporary_product", "items__product")
+            )
 
-                orders = (
-                    base_qs.filter(
-                        q_devolucao_atrasada | q_evento_passado_devolucao
-                    )
-                    .distinct()
-                    .select_related(
-                        "renter",
-                        "employee",
-                        "attendant",
-                        "renter__person_type",
-                        "event",
-                        "justification_reason",
-                    )
-                    .prefetch_related("items__temporary_product", "items__product")
-                )
-
-            elif phase.name == "AGUARDANDO_DEVOLUCAO":
-                # Fase AGUARDANDO_DEVOLUCAO: todas as OS nesta fase
-                orders = (
-                    base_qs.filter(
-                        service_order_phase=phase,
-                    )
-                    .select_related(
-                        "renter",
-                        "employee",
-                        "attendant",
-                        "renter__person_type",
-                        "event",
-                        "justification_reason",
-                    )
-                    .prefetch_related("items__temporary_product", "items__product")
-                )
-
-            elif phase.name == "EM_PRODUCAO":
-                # Fase EM_PRODUCAO: todas as OS nesta fase
-                orders = (
-                    base_qs.filter(
-                        service_order_phase=phase,
-                    )
-                    .select_related(
-                        "renter",
-                        "employee",
-                        "attendant",
-                        "renter__person_type",
-                        "event",
-                        "justification_reason",
-                    )
-                    .prefetch_related("items__temporary_product", "items__product")
-                )
-
-            elif phase.name == "AGUARDANDO_RETIRADA":
-                # Fase AGUARDANDO_RETIRADA: todas as OS nesta fase
-                # Marcar com flag esta_atrasada=True as que estão atrasadas
-                orders = (
-                    base_qs.filter(
-                        service_order_phase=phase,
-                    )
-                    .select_related(
-                        "renter",
-                        "employee",
-                        "attendant",
-                        "renter__person_type",
-                        "event",
-                        "justification_reason",
-                    )
-                    .prefetch_related("items__temporary_product", "items__product")
-                )
-
+            if phase.name == "AGUARDANDO_RETIRADA":
                 # Atualizar flag de atraso para cada OS
                 for order in orders:
                     esta_atrasada = False
@@ -3334,21 +2946,6 @@ class ServiceOrderListByPhaseAPIView(APIView):
                     if order.esta_atrasada != esta_atrasada:
                         order.esta_atrasada = esta_atrasada
                         order.save()
-
-            else:
-                # Outras fases: comportamento normal
-                orders = (
-                    base_qs.filter(service_order_phase=phase)
-                    .select_related(
-                        "renter",
-                        "employee",
-                        "attendant",
-                        "renter__person_type",
-                        "event",
-                        "justification_reason",
-                    )
-                    .prefetch_related("items__temporary_product", "items__product")
-                )
 
             data = []
             for order in orders:
@@ -3428,146 +3025,7 @@ class ServiceOrderListByPhaseAPIView(APIView):
                 else:
                     order_data["justificativa_atraso"] = None
 
-                # Processar itens da OS
-                itens = []
-                acessorios = []
-
-                for item in order.items.all():
-                    # Determinar se é produto temporário ou produto real
-                    temp_product = item.temporary_product
-                    product = item.product
-
-                    if temp_product:
-                        # Produto temporário
-                        if temp_product.product_type in [
-                            "paleto",
-                            "camisa",
-                            "calca",
-                            "colete",
-                        ]:
-                            # Item de roupa
-                            item_data = {
-                                "tipo": temp_product.product_type,
-                                "cor": temp_product.color or "",
-                                "extras": temp_product.extras
-                                or temp_product.description
-                                or "",
-                                "venda": temp_product.venda or False,
-                                "extensor": False,  # Extensor só para passante
-                            }
-
-                            # Campos específicos por tipo
-                            if temp_product.product_type in ["paleto", "camisa"]:
-                                item_data.update(
-                                    {
-                                        "numero": temp_product.size
-                                        or "",  # ✅ Campo "numero" retorna o "size" do banco
-                                        "manga": temp_product.sleeve_length or "",
-                                        "marca": temp_product.brand or "",
-                                        "ajuste": item.adjustment_notes or "",
-                                    }
-                                )
-                            elif temp_product.product_type == "calca":
-                                item_data.update(
-                                    {
-                                        "numero": temp_product.size,
-                                        "cintura": temp_product.waist_size or "",
-                                        "perna": temp_product.leg_length or "",
-                                        "marca": temp_product.brand or "",
-                                        "ajuste_cintura": temp_product.ajuste_cintura
-                                        or "",
-                                        "ajuste_comprimento": temp_product.ajuste_comprimento
-                                        or "",
-                                    }
-                                )
-                            elif temp_product.product_type == "colete":
-                                item_data.update({"marca": temp_product.brand or ""})
-
-                            print(
-                                f"DEBUG ITEM: Retornando item - tipo: {item_data['tipo']}, numero: '{item_data.get('numero', '')}'"
-                            )
-                            itens.append(item_data)
-                        else:
-                            # Acessório
-                            acessorio_data = {
-                                "tipo": temp_product.product_type,
-                                "numero": temp_product.size
-                                or "",  # ✅ Campo "numero" retorna o "size" do banco
-                                "cor": temp_product.color or "",
-                                "descricao": temp_product.description or "",
-                                "marca": temp_product.brand or "",
-                                "extensor": temp_product.extensor or False,
-                                "venda": temp_product.venda or False,
-                            }
-                            print(
-                                f"DEBUG ACESSORIO: Retornando acessório - tipo: {acessorio_data['tipo']}, numero: '{acessorio_data['numero']}'"
-                            )
-                            acessorios.append(acessorio_data)
-
-                    elif product:
-                        # Produto real do estoque
-                        if product.tipo.lower() in [
-                            "paleto",
-                            "camisa",
-                            "calça",
-                            "colete",
-                        ]:
-                            # Item de roupa
-                            item_data = {
-                                "tipo": product.tipo.lower(),
-                                "cor": product.cor or "",
-                                "extras": product.nome_produto or "",
-                                "venda": False,  # Produtos do estoque não são vendidos
-                                "extensor": False,
-                            }
-
-                            # Campos específicos por tipo
-                            if product.tipo.lower() in ["paleto", "camisa"]:
-                                item_data.update(
-                                    {
-                                        "numero": (
-                                            str(product.tamanho)
-                                            if product.tamanho
-                                            else ""
-                                        ),  # ✅ Campo "numero" retorna o "tamanho" do produto do estoque
-                                        "manga": "",
-                                        "marca": product.marca or "",
-                                        "ajuste": item.adjustment_notes or "",
-                                    }
-                                )
-                            elif product.tipo.lower() == "calça":
-                                item_data.update(
-                                    {
-                                        "numero": (
-                                            str(product.tamanho)
-                                            if product.tamanho
-                                            else ""
-                                        ),  # ✅ Campo "numero" retorna o "tamanho" do produto do estoque
-                                        "cintura": "",
-                                        "perna": "",
-                                        "marca": product.marca or "",
-                                        "ajuste_cintura": "",
-                                        "ajuste_comprimento": "",
-                                    }
-                                )
-                            elif product.tipo.lower() == "colete":
-                                item_data.update({"marca": product.marca or ""})
-
-                            itens.append(item_data)
-                        else:
-                            # Acessório
-                            acessorio_data = {
-                                "tipo": product.tipo.lower(),
-                                "numero": (
-                                    str(product.tamanho) if product.tamanho else ""
-                                ),  # ✅ Campo "numero" retorna o "tamanho" do produto do estoque
-                                "cor": product.cor or "",
-                                "descricao": product.nome_produto or "",
-                                "marca": product.marca or "",
-                                "extensor": False,  # Produtos do estoque não têm extensor
-                                "venda": False,
-                            }
-                            acessorios.append(acessorio_data)
+                itens, acessorios = serialize_order_items(order)
 
                 # Dados da ordem de serviço no formato esperado pelo frontend
                 ordem_servico_data = {
@@ -3631,7 +3089,7 @@ class ServiceOrderPhaseCountsAPIView(APIView):
         return Response(
             {
                 name: (
-                    _orders_for_phase_tab(phases[name], today).count()
+                    orders_for_phase_tab(phases[name], today).count()
                     if name in phases
                     else 0
                 )
@@ -3793,7 +3251,7 @@ class ServiceOrderListByPhaseV2APIView(APIView):
                 _sync_awaiting_pickup_late_flag(phase, today)
 
             orders_qs = (
-                _orders_for_phase_tab(phase, today)
+                orders_for_phase_tab(phase, today)
                 .select_related(
                     "renter",
                     "employee",
@@ -3982,123 +3440,7 @@ class ServiceOrderListByPhaseV2APIView(APIView):
                 else:
                     order_data["justificativa_atraso"] = None
 
-                # Itens e acessórios (mesma lógica resumida)
-                itens = []
-                acessorios = []
-                for item in order.items.all():
-                    temp_product = item.temporary_product
-                    product = item.product
-
-                    if temp_product:
-                        if temp_product.product_type in [
-                            "paleto",
-                            "camisa",
-                            "calca",
-                            "colete",
-                        ]:
-                            item_data = {
-                                "tipo": temp_product.product_type,
-                                "cor": temp_product.color or "",
-                                "extras": temp_product.extras
-                                or temp_product.description
-                                or "",
-                                "venda": temp_product.venda or False,
-                                "extensor": False,
-                            }
-                            if temp_product.product_type in ["paleto", "camisa"]:
-                                item_data.update(
-                                    {
-                                        "numero": temp_product.size or "",
-                                        "manga": temp_product.sleeve_length or "",
-                                        "marca": temp_product.brand or "",
-                                        "ajuste": item.adjustment_notes or "",
-                                    }
-                                )
-                            elif temp_product.product_type == "calca":
-                                item_data.update(
-                                    {
-                                        "numero": temp_product.size,
-                                        "cintura": temp_product.waist_size or "",
-                                        "perna": temp_product.leg_length or "",
-                                        "marca": temp_product.brand or "",
-                                        "ajuste_cintura": temp_product.ajuste_cintura
-                                        or "",
-                                        "ajuste_comprimento": temp_product.ajuste_comprimento
-                                        or "",
-                                    }
-                                )
-                            elif temp_product.product_type == "colete":
-                                item_data.update({"marca": temp_product.brand or ""})
-                            itens.append(item_data)
-                        else:
-                            acessorio_data = {
-                                "tipo": temp_product.product_type,
-                                "numero": temp_product.size or "",
-                                "cor": temp_product.color or "",
-                                "descricao": temp_product.description or "",
-                                "marca": temp_product.brand or "",
-                                "extensor": temp_product.extensor or False,
-                                "venda": temp_product.venda or False,
-                            }
-                            acessorios.append(acessorio_data)
-                    elif product:
-                        if product.tipo.lower() in [
-                            "paleto",
-                            "camisa",
-                            "calça",
-                            "colete",
-                        ]:
-                            item_data = {
-                                "tipo": product.tipo.lower(),
-                                "cor": product.cor or "",
-                                "extras": product.nome_produto or "",
-                                "venda": False,
-                                "extensor": False,
-                            }
-                            if product.tipo.lower() in ["paleto", "camisa"]:
-                                item_data.update(
-                                    {
-                                        "numero": (
-                                            str(product.tamanho)
-                                            if product.tamanho
-                                            else ""
-                                        ),
-                                        "manga": "",
-                                        "marca": product.marca or "",
-                                        "ajuste": item.adjustment_notes or "",
-                                    }
-                                )
-                            elif product.tipo.lower() == "calça":
-                                item_data.update(
-                                    {
-                                        "numero": (
-                                            str(product.tamanho)
-                                            if product.tamanho
-                                            else ""
-                                        ),
-                                        "cintura": "",
-                                        "perna": "",
-                                        "marca": product.marca or "",
-                                        "ajuste_cintura": "",
-                                        "ajuste_comprimento": "",
-                                    }
-                                )
-                            elif product.tipo.lower() == "colete":
-                                item_data.update({"marca": product.marca or ""})
-                            itens.append(item_data)
-                        else:
-                            acessorio_data = {
-                                "tipo": product.tipo.lower(),
-                                "numero": (
-                                    str(product.tamanho) if product.tamanho else ""
-                                ),
-                                "cor": product.cor or "",
-                                "descricao": product.nome_produto or "",
-                                "marca": product.marca or "",
-                                "extensor": False,
-                                "venda": False,
-                            }
-                            acessorios.append(acessorio_data)
+                itens, acessorios = serialize_order_items(order)
 
                 ordem_servico_data = {
                     "data_pedido": order.order_date,
@@ -4226,7 +3568,7 @@ class VirtualServiceOrderCreateAPIView(APIView):
             if data.get("sinal"):
                 sinal = data["sinal"]
                 sinal_amount = Decimal(str(sinal["amount"]))
-                payment_details.append(_build_payment_entry(
+                payment_details.append(build_payment_entry(
                     float(sinal_amount), sinal["forma_pagamento"], "sinal", data=sinal.get("data"),
                 ))
                 advance_payment += sinal_amount
@@ -4236,7 +3578,7 @@ class VirtualServiceOrderCreateAPIView(APIView):
             if data.get("restante"):
                 restante = data["restante"]
                 restante_amount = Decimal(str(restante["amount"]))
-                payment_details.append(_build_payment_entry(
+                payment_details.append(build_payment_entry(
                     float(restante_amount), restante["forma_pagamento"], "restante", data=restante.get("data"),
                 ))
                 advance_payment += restante_amount
@@ -4246,7 +3588,7 @@ class VirtualServiceOrderCreateAPIView(APIView):
             if data.get("indenizacao"):
                 indenizacao = data["indenizacao"]
                 indenizacao_amount = Decimal(str(indenizacao["amount"]))
-                payment_details.append(_build_payment_entry(
+                payment_details.append(build_payment_entry(
                     float(indenizacao_amount), indenizacao["forma_pagamento"], "indenizacao", data=indenizacao.get("data"),
                 ))
                 advance_payment += indenizacao_amount
@@ -4259,7 +3601,7 @@ class VirtualServiceOrderCreateAPIView(APIView):
                 # so finance aggregations show negative value (item #5).
                 estorno = data["estorno"]
                 estorno_amount = Decimal(str(estorno["amount"]))
-                payment_details.append(_build_payment_entry(
+                payment_details.append(build_payment_entry(
                     float(estorno_amount), estorno["forma_pagamento"], "estorno", data=estorno.get("data"),
                 ))
                 advance_payment -= estorno_amount
@@ -4649,7 +3991,7 @@ class ServiceOrderRefundAPIView(APIView):
             refund_amount = Decimal(str(amount))
 
             current_details = service_order.payment_details or []
-            current_details.append(_build_payment_entry(
+            current_details.append(build_payment_entry(
                 float(refund_amount),
                 forma_pagamento,
                 "estorno",
@@ -4713,7 +4055,7 @@ class ServiceOrderAddPaymentAPIView(APIView):
                 pag_amount = Decimal(str(amount))
                 total_added += pag_amount
 
-                current_details.append(_build_payment_entry(
+                current_details.append(build_payment_entry(
                     float(pag_amount),
                     forma,
                     "parcial",
@@ -4785,7 +4127,7 @@ class ServiceOrderPaymentEntryAPIView(APIView):
 
     def _persist(self, service_order, details):
         service_order.payment_details = details
-        service_order.advance_payment = _recompute_advance_payment(details)
+        service_order.advance_payment = recompute_advance_payment(details)
         formas = []
         for entry in details:
             forma = entry.get("forma_pagamento")
@@ -4826,7 +4168,7 @@ class ServiceOrderPaymentEntryAPIView(APIView):
             entry["tipo"] = request.data["tipo"]
         if "data" in request.data:
             new_data = request.data["data"]
-            normalized = _build_payment_entry(0, "", "tmp", data=new_data)["data"]
+            normalized = build_payment_entry(0, "", "tmp", data=new_data)["data"]
             entry["data"] = normalized
         if "motivo" in request.data:
             entry["motivo"] = request.data["motivo"]
@@ -5025,138 +4367,7 @@ class ServiceOrderListByClientAPIView(APIView):
                     "event_name": order.event.name if order.event else None,
                 }
 
-                # Processar itens da OS
-                itens = []
-                acessorios = []
-
-                for item in order.items.all():
-                    # Determinar se é produto temporário ou produto real
-                    temp_product = item.temporary_product
-                    product = item.product
-
-                    if temp_product:
-                        # Produto temporário
-                        if temp_product.product_type in [
-                            "paleto",
-                            "camisa",
-                            "calca",
-                            "colete",
-                        ]:
-                            # Item de roupa
-                            item_data = {
-                                "tipo": temp_product.product_type,
-                                "cor": temp_product.color or "",
-                                "extras": temp_product.extras
-                                or temp_product.description
-                                or "",
-                                "venda": temp_product.venda or False,
-                                "extensor": False,
-                            }
-
-                            # Campos específicos por tipo
-                            if temp_product.product_type in ["paleto", "camisa"]:
-                                item_data.update(
-                                    {
-                                        "numero": temp_product.size or "",
-                                        "manga": temp_product.sleeve_length or "",
-                                        "marca": temp_product.brand or "",
-                                        "ajuste": item.adjustment_notes or "",
-                                    }
-                                )
-                            elif temp_product.product_type == "calca":
-                                item_data.update(
-                                    {
-                                        "numero": temp_product.size,
-                                        "cintura": temp_product.waist_size or "",
-                                        "perna": temp_product.leg_length or "",
-                                        "marca": temp_product.brand or "",
-                                        "ajuste_cintura": temp_product.ajuste_cintura
-                                        or "",
-                                        "ajuste_comprimento": temp_product.ajuste_comprimento
-                                        or "",
-                                    }
-                                )
-                            elif temp_product.product_type == "colete":
-                                item_data.update({"marca": temp_product.brand or ""})
-
-                            itens.append(item_data)
-                        else:
-                            # Acessório
-                            acessorio_data = {
-                                "tipo": temp_product.product_type,
-                                "numero": temp_product.size or "",
-                                "cor": temp_product.color or "",
-                                "descricao": temp_product.description or "",
-                                "marca": temp_product.brand or "",
-                                "extensor": temp_product.extensor or False,
-                                "venda": temp_product.venda or False,
-                            }
-                            acessorios.append(acessorio_data)
-
-                    elif product:
-                        # Produto real do estoque
-                        if product.tipo.lower() in [
-                            "paleto",
-                            "camisa",
-                            "calça",
-                            "colete",
-                        ]:
-                            # Item de roupa
-                            item_data = {
-                                "tipo": product.tipo.lower(),
-                                "cor": product.cor or "",
-                                "extras": product.nome_produto or "",
-                                "venda": False,
-                                "extensor": False,
-                            }
-
-                            # Campos específicos por tipo
-                            if product.tipo.lower() in ["paleto", "camisa"]:
-                                item_data.update(
-                                    {
-                                        "numero": (
-                                            str(product.tamanho)
-                                            if product.tamanho
-                                            else ""
-                                        ),
-                                        "manga": "",
-                                        "marca": product.marca or "",
-                                        "ajuste": item.adjustment_notes or "",
-                                    }
-                                )
-                            elif product.tipo.lower() == "calça":
-                                item_data.update(
-                                    {
-                                        "numero": (
-                                            str(product.tamanho)
-                                            if product.tamanho
-                                            else ""
-                                        ),
-                                        "cintura": "",
-                                        "perna": "",
-                                        "marca": product.marca or "",
-                                        "ajuste_cintura": "",
-                                        "ajuste_comprimento": "",
-                                    }
-                                )
-                            elif product.tipo.lower() == "colete":
-                                item_data.update({"marca": product.marca or ""})
-
-                            itens.append(item_data)
-                        else:
-                            # Acessório
-                            acessorio_data = {
-                                "tipo": product.tipo.lower(),
-                                "numero": (
-                                    str(product.tamanho) if product.tamanho else ""
-                                ),
-                                "cor": product.cor or "",
-                                "descricao": product.nome_produto or "",
-                                "marca": product.marca or "",
-                                "extensor": False,
-                                "venda": False,
-                            }
-                            acessorios.append(acessorio_data)
+                itens, acessorios = serialize_order_items(order)
 
                 # Dados da ordem de serviço no formato esperado pelo frontend
                 ordem_servico_data = {
@@ -5340,12 +4551,7 @@ class ServiceOrderPlanilhaAPIView(APIView):
 
     permission_classes = [IsAuthenticated]
 
-    CONFIRMED_PHASES = {
-        "EM_PRODUCAO",
-        "AGUARDANDO_RETIRADA",
-        "AGUARDANDO_DEVOLUCAO",
-        "FINALIZADO",
-    }
+    CONFIRMED_PHASES = set(CLOSED_PHASES)
 
     def _build_row(self, order, pag_date, pag_amount, pag_method, pag_tipo):
         """Build a single planilha row from an order + payment entry."""
@@ -6043,12 +5249,7 @@ class EventListWithStatusAPIView(APIView):
                 orders_in_progress=models.Count(
                     "service_orders",
                     filter=models.Q(
-                        service_orders__service_order_phase__name__in=[
-                            "PENDENTE",
-                            "EM_PRODUCAO",
-                            "AGUARDANDO_RETIRADA",
-                            "AGUARDANDO_DEVOLUCAO",
-                        ]
+                        service_orders__service_order_phase__name__in=IN_PROGRESS_PHASES
                     ),
                 ),
             )[start_idx:end_idx]
@@ -6089,34 +5290,13 @@ class EventListWithStatusAPIView(APIView):
 
     def _calculate_event_status(self, event, today):
         """Calcula o status do evento a partir das contagens anotadas na query."""
-
-        # Se não tem data do evento definida, não podemos calcular status
-        if not event.event_date:
-            return "N/A"
-
-        # Garantir que event_date seja datetime.date para comparação
-        event_date = event.event_date
-        if hasattr(event.event_date, "date"):
-            event_date = event.event_date.date()
-
-        # Se o evento ainda não passou da data
-        if event_date >= today:
-            return "AGENDADO"
-
-        # Evento passou da data e não possui nenhuma OS vinculada
-        if event.orders_total == 0:
-            return "CANCELADO"
-
-        # Se todas as OS foram finalizadas
-        if event.orders_finished == event.orders_total:
-            return "FINALIZADO"
-
-        # Se ainda há OS em andamento após a data do evento
-        if event.orders_in_progress > 0:
-            return "POSSUI PENDÊNCIAS"
-
-        # Caso geral - evento passou e tem OS mas não finalizadas corretamente
-        return "CANCELADO"
+        return event_status(
+            event.event_date,
+            event.orders_total,
+            event.orders_finished,
+            event.orders_in_progress,
+            today,
+        )
 
     def _get_most_recent_update_date(self, event, service_orders):
         """Calcula a data de atualização mais recente entre evento e suas OS"""
@@ -6246,50 +5426,24 @@ class EventDetailAPIView(APIView):
             )
 
     def _calculate_event_status(self, event, service_orders, today):
-        """Calcula o status do evento baseado nas ordens de serviço"""
-
-        # Se não tem data do evento definida, não podemos calcular status
-        if not event.event_date:
-            return "N/A"
-
-        # Garantir que event_date seja datetime.date para comparação
-        event_date = event.event_date
-        if hasattr(event.event_date, "date"):
-            event_date = event.event_date.date()
-
-        # Se o evento ainda não passou da data
-        if event_date >= today:
-            return "AGENDADO"
-
-        # Evento já passou da data
-        if service_orders.count() == 0:
-            # Evento passou da data e não possui nenhuma OS vinculada
-            return "CANCELADO"
-
-        # Verificar status das OS vinculadas
-        os_finalizadas = service_orders.filter(
-            service_order_phase__name="FINALIZADO"
-        ).count()
-
-        os_em_andamento = service_orders.filter(
-            service_order_phase__name__in=[
-                "PENDENTE",
-                "EM_PRODUCAO",
-                "AGUARDANDO_RETIRADA",
-                "AGUARDANDO_DEVOLUCAO",
-            ]
-        ).count()
-
-        # Se todas as OS foram finalizadas
-        if os_finalizadas == service_orders.count():
-            return "FINALIZADO"
-
-        # Se ainda há OS em andamento após a data do evento
-        if os_em_andamento > 0:
-            return "POSSUI PENDÊNCIAS"
-
-        # Caso geral - evento passou e tem OS mas não finalizadas corretamente
-        return "CANCELADO"
+        """Status do evento; as contagens saem das OS vinculadas em uma query."""
+        counts = service_orders.aggregate(
+            total=models.Count("id"),
+            finished=models.Count(
+                "id", filter=models.Q(service_order_phase__name="FINALIZADO")
+            ),
+            in_progress=models.Count(
+                "id",
+                filter=models.Q(service_order_phase__name__in=IN_PROGRESS_PHASES),
+            ),
+        )
+        return event_status(
+            event.event_date,
+            counts["total"],
+            counts["finished"],
+            counts["in_progress"],
+            today,
+        )
 
     def _get_most_recent_update_date(self, event, service_orders):
         """Calcula a data de atualização mais recente entre evento e suas OS"""
