@@ -130,6 +130,32 @@ class TestReverse:
         assert (sinal["forma_pagamento"], sinal["data"]) == ("debito", "2026-03-15T00:00:00-03:00")
         assert "forma_original" not in sinal and "data_original" not in sinal
 
+    def test_reverse_keeps_methods_paid_after(self, admin_client, legacy_order):
+        _forward()
+        resp = admin_client.post(
+            f"/api/v1/service-orders/{legacy_order.id}/add-payment/",
+            {"payments": [{"amount": 20, "forma_pagamento": "debito"}]},
+            format="json",
+        )
+        assert resp.status_code == 200, resp.content
+        _reverse()
+        legacy_order.refresh_from_db()
+        assert legacy_order.payment_method == ORIGINAL_METHOD + ", debito"
+        assert legacy_order.payment_details[:-1] == ORIGINAL_DETAILS
+
+    def test_reverse_keeps_sinal_moved_with_the_order_date(self, legacy_order):
+        from service_control.payments import move_sinal_entries_to_date
+
+        _forward()
+        legacy_order.refresh_from_db()
+        details = legacy_order.payment_details
+        assert move_sinal_entries_to_date(details, date(2026, 3, 10), date(2026, 3, 20)) == 1
+        legacy_order.payment_details = details
+        legacy_order.save(update_fields=["payment_details"])
+        _reverse()
+        legacy_order.refresh_from_db()
+        assert legacy_order.payment_details[0]["data"].startswith("2026-03-20")
+
 
 @pytest.mark.parametrize("raw", [
     "2026-03-10T12:00:00+00:00", "2026-03-11T01:00:00+00:00", "2026-03-10T09:00:00Z",
@@ -173,3 +199,14 @@ class TestAuditCommand:
         assert f"OS {drifted.id}: advance_payment 999.00, livro 100.00" in report
         legacy_order.refresh_from_db()
         assert legacy_order.payment_details == before
+
+    def test_unreadable_amount_is_reported_not_fatal(self, db, client_person):
+        sujo = ServiceOrder.objects.create(
+            renter=client_person, order_date=date(2026, 3, 10),
+            total_value=Decimal("100"), advance_payment=Decimal("0"),
+            payment_details=[{"id": "x", "amount": "cem", "forma_pagamento": "pix",
+                              "tipo": "sinal", "data": "2026-03-10T10:00:00-03:00"}],
+        )
+        out = StringIO()
+        call_command("audit_payment_entries", "--dry-run", stdout=out)
+        assert f"OS {sujo.id} lançamento x: valor 'cem'" in out.getvalue()

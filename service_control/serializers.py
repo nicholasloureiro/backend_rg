@@ -1,3 +1,4 @@
+from django.utils import translation
 from rest_framework import serializers
 from drf_spectacular.utils import extend_schema_field, OpenApiTypes
 
@@ -33,6 +34,25 @@ INTEGER_ERRORS = {
     "max_string_length": "Número grande demais.",
 }
 BOOLEAN_ERRORS = {"invalid": "Informe verdadeiro ou falso."}
+# O catálogo pt_BR do DRF traduz estes, mas mostra os formatos como YYYY-MM-DD.
+DATE_ERRORS = {"invalid": "Data inválida. Use AAAA-MM-DD."}
+DATETIME_ERRORS = {
+    "invalid": "Data e hora inválidas. Use AAAA-MM-DDTHH:MM.",
+    "date": "Informe data e hora, não só a data.",
+}
+
+
+class PtBrErrorsMixin:
+    """Valida com o catálogo pt_BR do DRF ativo.
+
+    LANGUAGE_CODE é en-us, então "required", "null", "max_length", "invalid"
+    etc. saíam em inglês nas respostas 400 que o atendente lê. Os textos do DRF
+    são formatados no momento do erro, por isso basta ativar o idioma aqui.
+    """
+
+    def is_valid(self, *args, **kwargs):
+        with translation.override("pt-br"):
+            return super().is_valid(*args, **kwargs)
 
 
 class ServiceOrderPhaseSerializer(serializers.ModelSerializer):
@@ -268,11 +288,11 @@ class PaymentFormItemSerializer(serializers.Serializer):
     parcelas = _parcelas_field()
 
 
-class ServiceOrderMarkRetrievedSerializer(serializers.Serializer):
+class ServiceOrderMarkRetrievedSerializer(PtBrErrorsMixin, serializers.Serializer):
     """Serializer para marcar ordem de serviço como retirada"""
 
     receive_remaining_payment = serializers.BooleanField(
-        required=False, default=False, help_text="Indica se o cliente está pagando o restante na retirada"
+        required=False, default=False, error_messages=BOOLEAN_ERRORS, help_text="Indica se o cliente está pagando o restante na retirada"
     )
     remaining_amount = serializers.DecimalField(
         max_digits=10, decimal_places=2, required=False, allow_null=True, help_text="Valor total sendo pago na retirada"
@@ -287,11 +307,13 @@ class VirtualPaymentItemSerializer(serializers.Serializer):
     """Item de pagamento para OS virtual"""
     amount = serializers.DecimalField(max_digits=10, decimal_places=2, help_text="Valor do pagamento")
     forma_pagamento = serializers.CharField(max_length=50, help_text="Forma de pagamento")
-    data = serializers.DateTimeField(required=False, allow_null=True, help_text="Data do pagamento")
+    data = serializers.DateTimeField(
+        required=False, allow_null=True, error_messages=DATETIME_ERRORS, help_text="Data do pagamento"
+    )
     parcelas = _parcelas_field()
 
 
-class VirtualServiceOrderCreateSerializer(serializers.Serializer):
+class VirtualServiceOrderCreateSerializer(PtBrErrorsMixin, serializers.Serializer):
     """Serializer para criar OS virtual de lançamento de pagamento"""
     renter_id = serializers.IntegerField(required=False, allow_null=True, help_text="ID do cliente (opcional para OS virtual)")
     client_name = serializers.CharField(
@@ -826,7 +848,7 @@ class EventCreateSerializer(serializers.Serializer):
     )
 
 
-class EventUpdateSerializer(serializers.Serializer):
+class EventUpdateSerializer(PtBrErrorsMixin, serializers.Serializer):
     name = serializers.CharField(
         max_length=255, required=False, help_text="Nome do evento"
     )
@@ -834,7 +856,7 @@ class EventUpdateSerializer(serializers.Serializer):
         required=False, allow_blank=True, help_text="Descrição do evento"
     )
     event_date = serializers.DateField(
-        required=False, allow_null=True, help_text="Data do evento (YYYY-MM-DD)"
+        required=False, allow_null=True, error_messages=DATE_ERRORS, help_text="Data do evento (YYYY-MM-DD)"
     )
 
 
@@ -844,7 +866,7 @@ class EventAddParticipantsSerializer(serializers.Serializer):
     )
 
 
-class EventLinkServiceOrderSerializer(serializers.Serializer):
+class EventLinkServiceOrderSerializer(PtBrErrorsMixin, serializers.Serializer):
     """Serializer para vincular ordem de serviço a um evento"""
 
     service_order_id = serializers.IntegerField(help_text="ID da ordem de serviço")

@@ -28,6 +28,7 @@ from .payments import (
     normalize_payment_method,
     normalize_payment_timestamp,
     parse_parcelas,
+    parse_positive_amount,
     payment_details_payload,
     payment_method_label,
     payment_methods_string,
@@ -111,7 +112,12 @@ def _first_error(errors, path=""):
     """("campo.subcampo", mensagem) do primeiro erro de um serializer."""
     if isinstance(errors, dict):
         for key, value in errors.items():
-            found = _first_error(value, f"{path}.{key}" if path else str(key))
+            # ListField indexa os erros dos itens com int: mostra como payment_forms[0].
+            if isinstance(key, int):
+                child_path = f"{path}[{key}]"
+            else:
+                child_path = f"{path}.{key}" if path else str(key)
+            found = _first_error(value, child_path)
             if found:
                 return found
         return None
@@ -1991,6 +1997,8 @@ class ServiceOrderReturnToPendingAPIView(APIView):
                             old_data = entry.get("data", "")
                             time_part = old_data[10:] if len(old_data) > 10 else ""
                             entry["data"] = str(today) + time_part
+                            # Re-estampado: a volta da migração 0037 não o devolve ao dia antigo.
+                            entry.pop("data_original", None)
 
             service_order.save()
 
@@ -3853,13 +3861,13 @@ class ServiceOrderRefundAPIView(APIView):
             motivo = request.data.get("motivo", "")
             data_pagamento = request.data.get("data")
 
-            if not amount or Decimal(str(amount)) <= 0:
+            # Decimal("abc") dentro do try/except Exception virava 500.
+            refund_amount = parse_positive_amount(amount)
+            if refund_amount is None:
                 return Response(
                     {"error": "Valor do estorno deve ser maior que zero."},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
-
-            refund_amount = Decimal(str(amount))
             try:
                 parcelas = parse_parcelas(request.data.get("parcelas"))
             except PaymentLedgerError as error:
@@ -3913,7 +3921,7 @@ class ServiceOrderAddPaymentAPIView(APIView):
             service_order = get_object_or_404(ServiceOrder, id=order_id)
 
             payments = request.data.get("payments", [])
-            if not payments:
+            if not payments or not isinstance(payments, list):
                 return Response(
                     {"error": "Lista de pagamentos é obrigatória."},
                     status=status.HTTP_400_BAD_REQUEST,
@@ -3924,11 +3932,16 @@ class ServiceOrderAddPaymentAPIView(APIView):
 
             # Valida tudo antes de gravar: um item ruim não deixa metade lançada.
             for pag in payments:
-                amount = pag.get("amount")
+                if not isinstance(pag, dict):
+                    return Response(
+                        {"error": "Cada pagamento deve ser um objeto com valor e forma de pagamento."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
                 forma = pag.get("forma_pagamento", "")
                 data_pagamento = pag.get("data")
 
-                if not amount or Decimal(str(amount)) <= 0:
+                pag_amount = parse_positive_amount(pag.get("amount"))
+                if pag_amount is None:
                     return Response(
                         {"error": "Cada pagamento deve ter valor maior que zero."},
                         status=status.HTTP_400_BAD_REQUEST,
@@ -3946,7 +3959,6 @@ class ServiceOrderAddPaymentAPIView(APIView):
                         {"error": PAYMENT_DATE_ERROR}, status=status.HTTP_400_BAD_REQUEST
                     )
 
-                pag_amount = Decimal(str(amount))
                 total_added += pag_amount
                 new_entries.append(build_payment_entry(
                     float(pag_amount),
@@ -4079,6 +4091,9 @@ class ServiceOrderPaymentEntryAPIView(APIView):
             entry.pop("parcelas", None)
         elif parcelas:
             entry["parcelas"] = parcelas
+        elif "parcelas" in request.data:
+            # parcelas: null (ou vazio) enviado de propósito limpa; ausente mantém.
+            entry.pop("parcelas", None)
         if "tipo" in request.data:
             entry["tipo"] = request.data["tipo"]
         if new_data not in (None, ""):

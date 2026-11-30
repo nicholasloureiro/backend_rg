@@ -4,7 +4,7 @@ Só lê: mostra o que a migração vai mudar no caixa de cada dia, para conferir
 a loja antes de aplicar em produção.
 """
 
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 
 from django.core.management.base import BaseCommand, CommandError
 
@@ -17,6 +17,15 @@ from service_control.payments import (
 
 KNOWN_METHODS = {"pix", "dinheiro", "credito", "debito", "transferencia", "link", "voucher"}
 CENT = Decimal("0.01")
+
+
+def _readable_amount(raw):
+    if raw is None or raw == "":
+        return True  # recompute_advance_payment lê vazio como zero
+    try:
+        return Decimal(str(raw)).is_finite()
+    except (InvalidOperation, TypeError, ValueError):
+        return False
 
 
 def _old_day(raw):
@@ -49,7 +58,7 @@ class Command(BaseCommand):
             raise CommandError("Este comando só gera relatório; rode com --dry-run.")
         limit = options["limit"]
 
-        moved, unknown, drifted = [], {}, []
+        moved, unknown, drifted, unreadable = [], {}, [], []
         orders = (
             ServiceOrder.objects.exclude(payment_details__isnull=True)
             .only("id", "advance_payment", "payment_details")
@@ -67,10 +76,15 @@ class Command(BaseCommand):
                     moved.append(
                         f"OS {order.id} lançamento {entry.get('id')}: {old_day} -> {new_day}"
                     )
+                if not _readable_amount(entry.get("amount")):
+                    unreadable.append(
+                        f"OS {order.id} lançamento {entry.get('id')}: valor {entry.get('amount')!r}"
+                    )
                 method = normalize_payment_method(entry.get("forma_pagamento"))
                 if method and method not in KNOWN_METHODS:
                     unknown.setdefault(method, []).append(order.id)
-            if not entries:
+            # Valor ilegível já entrou na seção própria; somar o livro abortaria o relatório.
+            if not entries or not all(_readable_amount(e.get("amount")) for e in entries):
                 continue
             ledger = recompute_advance_payment(details).quantize(CENT)
             stored = Decimal(str(order.advance_payment or 0)).quantize(CENT)
@@ -84,6 +98,7 @@ class Command(BaseCommand):
         ]
         self._section("Formas fora da lista canônica", unknown_lines, limit)
         self._section("OS com valor pago diferente do livro", drifted, limit)
+        self._section("Lançamentos com valor ilegível", unreadable, limit)
 
     def _section(self, title, lines, limit):
         self.stdout.write(f"{title}: {len(lines)}")

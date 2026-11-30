@@ -93,6 +93,21 @@ class TestAddPayment:
         os_pix.refresh_from_db()
         assert len(os_pix.payment_details) == 1
 
+    @pytest.mark.parametrize("payments, message", [
+        ([{"amount": "abc", "forma_pagamento": "pix"}],
+         "Cada pagamento deve ter valor maior que zero."),
+        (["pix"], "Cada pagamento deve ser um objeto com valor e forma de pagamento."),
+        ("pix", "Lista de pagamentos é obrigatória."),
+    ])
+    def test_malformed_payload_is_400(self, admin_client, os_pix, payments, message):
+        resp = admin_client.post(
+            _url(os_pix, "add-payment"), {"payments": payments}, format="json"
+        )
+        assert resp.status_code == 400, resp.content
+        assert resp.data["error"] == message
+        os_pix.refresh_from_db()
+        assert len(os_pix.payment_details) == 1
+
     def test_unreadable_date_is_400(self, admin_client, os_pix):
         resp = admin_client.post(
             _url(os_pix, "add-payment"),
@@ -161,23 +176,32 @@ class TestMarkRetrieved:
         os_pix.refresh_from_db()
         assert os_pix.payment_method == "pix"
 
-    @pytest.mark.parametrize("payment_forms", [
-        [{"amount": "abc", "forma_pagamento": "pix"}],
-        [{"amount": "200.00", "forma_pagamento": "credito", "parcelas": 0}],
-        [{"amount": "200.00", "forma_pagamento": "credito", "parcelas": 25}],
+    # LANGUAGE_CODE é en-us: sem tradução explícita o atendente lia o texto padrão do DRF em inglês.
+    @pytest.mark.parametrize("overrides, message", [
+        ({"payment_forms": [{"amount": "abc", "forma_pagamento": "pix"}]},
+         "Dados inválidos em payment_forms[0].amount: Um número válido é necessário."),
+        ({"payment_forms": [{"amount": "200.00", "forma_pagamento": "credito", "parcelas": 0}]},
+         "Dados inválidos em payment_forms[0].parcelas: O valor mínimo é 1."),
+        ({"payment_forms": [{"amount": "200.00", "forma_pagamento": "credito", "parcelas": 25}]},
+         "Dados inválidos em payment_forms[0].parcelas: O valor máximo é 24."),
+        ({"payment_forms": [{"amount": "200.00"}]},
+         "Dados inválidos em payment_forms[0].forma_pagamento: Este campo é obrigatório."),
+        ({"payment_forms": [{"amount": "200.00", "forma_pagamento": "x" * 51}]},
+         "Dados inválidos em payment_forms[0].forma_pagamento: "
+         "Certifique-se de que este campo não tenha mais de 50 caracteres."),
+        ({"receive_remaining_payment": "talvez"},
+         "Dados inválidos em receive_remaining_payment: Informe verdadeiro ou falso."),
     ])
-    def test_invalid_payload_is_400_not_500(self, admin_client, os_pix, payment_forms):
-        resp = admin_client.post(
-            _url(os_pix, "mark-retrieved"),
-            {
-                "receive_remaining_payment": True,
-                "remaining_amount": "200.00",
-                "payment_forms": payment_forms,
-            },
-            format="json",
-        )
+    def test_invalid_payload_is_400_not_500(self, admin_client, os_pix, overrides, message):
+        payload = {
+            "receive_remaining_payment": True,
+            "remaining_amount": "200.00",
+            "payment_forms": [{"amount": "200.00", "forma_pagamento": "pix"}],
+        }
+        payload.update(overrides)
+        resp = admin_client.post(_url(os_pix, "mark-retrieved"), payload, format="json")
         assert resp.status_code == 400, resp.content
-        assert "error" in resp.data
+        assert resp.data["error"] == message
         os_pix.refresh_from_db()
         assert os_pix.service_order_phase.name == "AGUARDANDO_RETIRADA"
 
@@ -197,6 +221,16 @@ class TestRefund:
             "estorno", "credito", 2,
         )
         assert os_pix.payment_method == "pix, credito"
+
+    @pytest.mark.parametrize("amount", ["abc", "NaN", 0])
+    def test_unreadable_amount_is_400(self, admin_client, os_pix, amount):
+        resp = admin_client.post(
+            _url(os_pix, "refund"), {"amount": amount, "forma_pagamento": "pix"}, format="json"
+        )
+        assert resp.status_code == 400, resp.content
+        assert resp.data["error"] == "Valor do estorno deve ser maior que zero."
+        os_pix.refresh_from_db()
+        assert len(os_pix.payment_details) == 1
 
     def test_invalid_parcelas_is_400(self, admin_client, os_pix):
         resp = admin_client.post(
@@ -243,15 +277,22 @@ class TestVirtualCreate:
         order = ServiceOrder.objects.get(id=resp.data["service_order_id"])
         assert order.payment_details[0]["data"] == "2026-03-10T23:30:00-03:00"
 
-    @pytest.mark.parametrize("payload", [
-        {"client_name": "AVULSO", "total_value": "abc"},
-        {"client_name": "AVULSO", "total_value": "10.00",
-         "sinal": {"amount": "10.00", "forma_pagamento": "credito", "parcelas": 30}},
+    @pytest.mark.parametrize("payload, message", [
+        ({"client_name": "AVULSO", "total_value": "abc"},
+         "Dados inválidos em total_value: Um número válido é necessário."),
+        ({"client_name": "AVULSO"},
+         "Dados inválidos em total_value: Este campo é obrigatório."),
+        ({"client_name": "AVULSO", "total_value": "10.00",
+          "sinal": {"amount": "10.00", "forma_pagamento": "credito", "parcelas": 30}},
+         "Dados inválidos em sinal.parcelas: O valor máximo é 24."),
+        ({"client_name": "AVULSO", "total_value": "10.00",
+          "sinal": {"amount": "10.00", "forma_pagamento": "pix", "data": "ontem"}},
+         "Dados inválidos em sinal.data: Data e hora inválidas. Use AAAA-MM-DDTHH:MM."),
     ])
-    def test_invalid_payload_is_400_not_500(self, admin_client, payload):
+    def test_invalid_payload_is_400_not_500(self, admin_client, payload, message):
         resp = admin_client.post(self.URL, payload, format="json")
         assert resp.status_code == 400, resp.content
-        assert "error" in resp.data
+        assert resp.data["error"] == message
         assert not ServiceOrder.objects.filter(is_virtual=True).exists()
 
 
@@ -279,6 +320,17 @@ class TestPatchPaymentEntry:
         entry = self._entry(os_pix)
         assert entry["forma_pagamento"] == "pix"
         assert "parcelas" not in entry
+
+    def test_null_parcelas_clears_them(self, admin_client, os_pix):
+        self._patch(admin_client, os_pix, {"forma_pagamento": "credito", "parcelas": 4})
+        resp = self._patch(admin_client, os_pix, {"parcelas": None})
+        assert resp.status_code == 200, resp.content
+        assert "parcelas" not in self._entry(os_pix)
+
+    def test_without_parcelas_keeps_them(self, admin_client, os_pix):
+        self._patch(admin_client, os_pix, {"forma_pagamento": "credito", "parcelas": 4})
+        self._patch(admin_client, os_pix, {"amount": 90})
+        assert self._entry(os_pix)["parcelas"] == 4
 
     def test_without_data_keeps_the_stored_datetime(self, admin_client, os_pix):
         self._patch(admin_client, os_pix, {"amount": 120})

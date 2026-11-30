@@ -69,6 +69,14 @@ class TestResgate:
                     f"sinal entry didn't move to today: {entry}"
                 )
 
+    def test_resgate_drops_pre_migration_date(self, admin_client, refused_order):
+        # A volta da migração 0037 não pode devolver o sinal re-estampado ao dia antigo.
+        refused_order.payment_details[0]["data_original"] = "2026-03-10T17:30:00+00:00"
+        refused_order.save(update_fields=["payment_details"])
+        admin_client.post(f"/api/v1/service-orders/{refused_order.id}/return-to-pending/")
+        refused_order.refresh_from_db()
+        assert "data_original" not in refused_order.payment_details[0]
+
     def test_non_recusada_return_to_pending_does_not_change_order_date(
         self, admin_client, db, client_person, admin_user
     ):

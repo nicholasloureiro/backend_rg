@@ -233,12 +233,27 @@ class TestErrosDeValidacaoSao400:
             {"event_date": "ontem"}, format="json",
         )
         assert resp.status_code == 400, resp.content
-        assert "event_date" in resp.data["error"]
+        assert resp.data["error"] == "Dados inválidos em event_date: Data inválida. Use AAAA-MM-DD."
 
-    def test_event_link(self, admin_client, eventos):
-        resp = admin_client.post(
-            "/api/v1/events/link-service-order/",
-            {"service_order_id": "abc", "event_id": eventos["futuro"].id}, format="json",
+    def test_event_update_name_too_long(self, admin_client, eventos):
+        resp = admin_client.put(
+            f"/api/v1/events/{eventos['futuro'].id}/update/",
+            {"name": "x" * 256}, format="json",
         )
         assert resp.status_code == 400, resp.content
-        assert "service_order_id" in resp.data["error"]
+        assert resp.data["error"] == (
+            "Dados inválidos em name: Certifique-se de que este campo não tenha mais de 255 caracteres."
+        )
+
+    @pytest.mark.parametrize("payload, message", [
+        ({"service_order_id": "abc"},
+         "Dados inválidos em service_order_id: Um número inteiro válido é exigido."),
+        ({}, "Dados inválidos em service_order_id: Este campo é obrigatório."),
+    ])
+    def test_event_link(self, admin_client, eventos, payload, message):
+        resp = admin_client.post(
+            "/api/v1/events/link-service-order/",
+            {"event_id": eventos["futuro"].id, **payload}, format="json",
+        )
+        assert resp.status_code == 400, resp.content
+        assert resp.data["error"] == message

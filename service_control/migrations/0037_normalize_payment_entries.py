@@ -10,8 +10,9 @@ que hoje as duas concordam.
 Cada lançamento guarda o que estava escrito em forma_original / data_original
 (uma vez só) e o primeiro lançamento da OS guarda o payment_method antigo em
 payment_method_original; a volta restaura a partir deles. Quem edita um
-lançamento depois remove o *_original do campo editado, para a volta não
-desfazer a edição.
+lançamento depois (PATCH, data do pedido, resgate) remove o *_original do campo
+editado, para a volta não desfazer a edição; formas lançadas depois da ida são
+acrescentadas ao payment_method restaurado, para a OS não perder esse pagamento.
 """
 
 import re
@@ -140,6 +141,17 @@ def normalize_entries(apps, schema_editor):
             order.save(update_fields=["payment_details", "payment_method"])
 
 
+def _with_later_methods(original, later_methods):
+    """Texto antigo + formas lançadas (ou editadas) depois da ida, sem repetir."""
+    parts = [original] if original else []
+    known = {normalize_method(part) for part in str(original or "").split(",")}
+    for method in later_methods:
+        if method and method not in known:
+            parts.append(method)
+            known.add(method)
+    return ", ".join(parts) if parts else original
+
+
 def restore_entries(apps, schema_editor):
     ServiceOrder = apps.get_model("service_control", "ServiceOrder")
     orders = ServiceOrder.objects.exclude(payment_details__isnull=True)
@@ -148,18 +160,27 @@ def restore_entries(apps, schema_editor):
         if not isinstance(details, list):
             continue
         changed = False
+        restored_method = False
+        later_methods = []
         for entry in details:
             if not isinstance(entry, dict):
                 continue
             if "forma_original" in entry:
                 entry["forma_pagamento"] = entry.pop("forma_original")
                 changed = True
+            elif entry.get("forma_pagamento"):
+                # Sem forma_original: lançado ou editado depois da ida; o texto antigo
+                # não o cita e restaurá-lo sozinho apagaria esse pagamento da OS.
+                later_methods.append(normalize_method(entry["forma_pagamento"]))
             if "data_original" in entry:
                 entry["data"] = entry.pop("data_original")
                 changed = True
             if "payment_method_original" in entry:
                 order.payment_method = entry.pop("payment_method_original")
+                restored_method = True
                 changed = True
+        if restored_method:
+            order.payment_method = _with_later_methods(order.payment_method, later_methods)
         if changed:
             order.payment_details = details
             order.save(update_fields=["payment_details", "payment_method"])

@@ -378,6 +378,26 @@ class TestMoveSinalEntriesToDate:
         move_sinal_entries_to_date(entries, date(2026, 3, 10), date(2026, 7, 1))
         assert entry_local_date_time(entries[0]) == ("2026-07-01", "23:59:59")
 
+    def test_moved_entry_forgets_its_pre_migration_date(self):
+        # Senão a volta da migração 0037 devolveria o sinal ao dia antigo.
+        entries = [_sinal("s1", 1.0, data="2026-03-10T14:30:00-03:00")]
+        entries[0]["data_original"] = "2026-03-10T17:30:00+00:00"
+        move_sinal_entries_to_date(entries, date(2026, 3, 10), date(2026, 3, 20))
+        assert "data_original" not in entries[0]
+
+    def test_date_only_entry_on_old_dst_start_day(self):
+        # 2018-11-04 começou o horário de verão à meia-noite: 00:00 não existiu.
+        entry = {"data": normalize_payment_timestamp("2018-11-04")}
+        assert entry_local_date_time(entry) == ("2018-11-04", None)
+        move_sinal_entries_to_date(
+            [{**entry, "tipo": "sinal"}], date(2018, 11, 4), date(2018, 11, 10)
+        )
+
+    def test_date_only_entry_moved_stays_date_only(self):
+        entries = [_sinal("s1", 1.0, data="2018-11-04T00:00:00-03:00")]
+        move_sinal_entries_to_date(entries, date(2018, 11, 4), date(2026, 3, 20))
+        assert entry_local_date_time(entries[0]) == ("2026-03-20", None)
+
     def test_nothing_to_move(self):
         assert move_sinal_entries_to_date(None, date(2026, 3, 10), date(2026, 3, 20)) == 0
         assert move_sinal_entries_to_date([], date(2026, 3, 10), date(2026, 3, 20)) == 0

@@ -9,7 +9,7 @@ import copy
 import re
 import unicodedata
 import uuid
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
 from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo
 
@@ -17,6 +17,8 @@ from django.utils import timezone
 from django.utils.dateparse import parse_date, parse_datetime
 
 SAO_PAULO = ZoneInfo("America/Sao_Paulo")
+# Offset com que a "data sem hora" é gravada (T00:00:00-03:00).
+_NO_TIME_OFFSET = timedelta(hours=-3)
 
 # Chaves canônicas e os nomes pelos quais cada forma já foi gravada/digitada.
 _METHOD_SYNONYMS = {
@@ -252,6 +254,10 @@ def _is_date_only_placeholder(parsed):
         return False
     if parsed.utcoffset().total_seconds() == 0:
         return parsed.time() == time(12, 0)
+    # Nos dias em que o horário de verão antigo começava à meia-noite (ex.: 2018-11-04)
+    # 00:00 não existiu: o texto gravado diz 00:00-03:00, mas em São Paulo vira 01:00.
+    if parsed.utcoffset() == _NO_TIME_OFFSET and parsed.time() == time.min:
+        return True
     return parsed.astimezone(SAO_PAULO).time() == time.min
 
 
@@ -285,8 +291,10 @@ def _entry_on_new_date(raw, new_date):
         return new_date.isoformat()
     if parsed.tzinfo is None:
         return datetime.combine(new_date, parsed.time()).isoformat()
-    if _is_date_only_placeholder(parsed) and parsed.utcoffset().total_seconds() == 0:
-        return f"{new_date.isoformat()}T12:00:00+00:00"
+    if _is_date_only_placeholder(parsed):
+        if parsed.utcoffset().total_seconds() == 0:
+            return f"{new_date.isoformat()}T12:00:00+00:00"
+        return _local_midnight_iso(new_date)
     local = parsed.astimezone(SAO_PAULO)
     return datetime.combine(new_date, local.time(), tzinfo=SAO_PAULO).isoformat()
 
@@ -307,8 +315,23 @@ def move_sinal_entries_to_date(payment_details, old_date, new_date):
         if local_date != old_iso:
             continue
         entry["data"] = _entry_on_new_date(entry["data"], new_date)
+        # A data agora segue o pedido: a volta da migração 0037 não pode desfazer isso.
+        entry.pop("data_original", None)
         moved += 1
     return moved
+
+
+def parse_positive_amount(raw):
+    """Valor digitado como Decimal > 0; None quando vazio, ilegível, zero ou negativo."""
+    if raw is None or isinstance(raw, bool) or raw == "":
+        return None
+    try:
+        amount = Decimal(str(raw))
+    except (InvalidOperation, TypeError, ValueError):
+        return None
+    if not amount.is_finite() or amount <= 0:
+        return None
+    return amount
 
 
 def _to_decimal(value):
