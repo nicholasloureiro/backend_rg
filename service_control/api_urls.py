@@ -44,6 +44,11 @@ from .api_views_complaints import (
     ComplaintListCreateAPIView,
     ComplaintSummaryAPIView,
 )
+from .api_views_contracts import (
+    ContractTemplateCurrentAPIView,
+    ContractTemplateDetailAPIView,
+    ContractTemplateListCreateAPIView,
+)
 
 urlpatterns = [
     # Eventos
@@ -232,5 +237,21 @@ urlpatterns = [
         "complaints/<int:complaint_id>/",
         ComplaintDetailAPIView.as_view(),
         name="api_complaint_detail",
+    ),
+    # Modelos de contrato
+    path(
+        "contracts/",
+        ContractTemplateListCreateAPIView.as_view(),
+        name="api_contract_template_list_create",
+    ),
+    path(
+        "contracts/current/",
+        ContractTemplateCurrentAPIView.as_view(),
+        name="api_contract_template_current",
+    ),
+    path(
+        "contracts/<int:template_id>/",
+        ContractTemplateDetailAPIView.as_view(),
+        name="api_contract_template_detail",
     ),
 ]

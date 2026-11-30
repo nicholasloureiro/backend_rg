@@ -333,3 +333,39 @@ class Complaint(BaseModel):
 
     def __str__(self):
         return f"{self.get_kind_display()} em {self.date}"
+
+
+class ContractTemplate(models.Model):
+    """Texto do contrato impresso na OS.
+
+    Versões são imutáveis: a OS guarda a versão que o cliente assinou, então
+    editar o contrato cria uma versão nova que passa a ser a vigente.
+    """
+
+    version = models.PositiveIntegerField(unique=True)
+    title = models.CharField(max_length=255)
+    clauses = models.JSONField(default=list, help_text="Lista ordenada de {titulo, texto}")
+    declarations = models.JSONField(default=list, help_text="Declarações assinadas, em ordem")
+    is_current = models.BooleanField(default=False)
+    created_by = models.ForeignKey(
+        Person,
+        on_delete=models.SET_NULL,
+        related_name="contract_templates_created",
+        null=True,
+        blank=True,
+    )
+    date_created = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "contract_templates"
+        ordering = ["-version"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["is_current"],
+                condition=models.Q(is_current=True),
+                name="unique_current_contract_template",
+            )
+        ]
+
+    def __str__(self):
+        return f"{self.title} v{self.version}"
