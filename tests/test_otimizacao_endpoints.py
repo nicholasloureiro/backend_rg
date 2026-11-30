@@ -116,10 +116,12 @@ class TestRecusaAutomatica:
     URL = "/api/v1/service-orders/v2/phase/RECUSADA/?ordering=-id"
 
     def test_evento_passado_recusa_e_preenche_data(self, admin_client, admin_user, fases):
+        # Só OS sem nada pago: com dinheiro recebido a recusa automática não age
+        # (cancelar uma OS paga é decisão do atendente).
         evento = Event.objects.create(name="E", event_date=ONTEM)
         os_ = nova_os(
             fases["PENDENTE"], admin_user, event=evento,
-            total_value=Decimal("300"), advance_payment=Decimal("100"),
+            total_value=Decimal("300"), advance_payment=Decimal("0"),
             remaining_payment=Decimal("0"),
         )
 
@@ -129,7 +131,7 @@ class TestRecusaAutomatica:
         assert os_.service_order_phase.name == "RECUSADA"
         assert os_.justification_refusal == "Cliente não retirou o produto"
         assert os_.data_recusa == HOJE
-        assert os_.remaining_payment == Decimal("200")  # recalculado, como fazia o save()
+        assert os_.remaining_payment == Decimal("300")  # recalculado, como fazia o save()
 
     def test_filtro_de_data_acha_a_os_recusada_automaticamente(
         self, admin_client, admin_user, fases

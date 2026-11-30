@@ -40,7 +40,51 @@ class TestPhaseTransitions:
         )
         assert response.status_code == 403
 
-    def test_sale_order_goes_to_finalizado_on_mark_retrieved(self, admin_client):
-        """TODO: create a Venda OS in AGUARDANDO_RETIRADA, call mark-retrieved,
-        verify phase becomes FINALIZADO (not AGUARDANDO_DEVOLUCAO)."""
-        pytest.skip("scaffold — fixture setup needed")
+    @pytest.mark.parametrize("service_type", ["Venda", "Compra"])
+    def test_sale_order_goes_to_finalizado_on_mark_retrieved(
+        self, admin_client, attendant_user, client_person, service_type
+    ):
+        """Venda em AGUARDANDO_RETIRADA: a retirada finaliza (venda não tem devolução)."""
+        phase, _ = ServiceOrderPhase.objects.get_or_create(name="AGUARDANDO_RETIRADA")
+        order = ServiceOrder.objects.create(
+            renter=client_person,
+            employee=attendant_user,
+            attendant=attendant_user,
+            order_date="2026-04-19",
+            service_order_phase=phase,
+            total_value=500,
+            advance_payment=500,
+            service_type=service_type,
+            esta_atrasada=True,
+        )
+        response = admin_client.post(
+            f"/api/v1/service-orders/{order.id}/mark-retrieved/", {}, format="json"
+        )
+        assert response.status_code == 200, response.content
+        order.refresh_from_db()
+        assert order.service_order_phase.name == "FINALIZADO"
+        assert order.data_finalizado is not None
+        assert order.data_retirado is not None
+        assert order.esta_atrasada is False
+
+    def test_rental_goes_to_awaiting_return_on_mark_retrieved(
+        self, admin_client, attendant_user, client_person
+    ):
+        phase, _ = ServiceOrderPhase.objects.get_or_create(name="AGUARDANDO_RETIRADA")
+        order = ServiceOrder.objects.create(
+            renter=client_person,
+            employee=attendant_user,
+            attendant=attendant_user,
+            order_date="2026-04-19",
+            service_order_phase=phase,
+            total_value=500,
+            advance_payment=500,
+            service_type="Aluguel",
+        )
+        response = admin_client.post(
+            f"/api/v1/service-orders/{order.id}/mark-retrieved/", {}, format="json"
+        )
+        assert response.status_code == 200, response.content
+        order.refresh_from_db()
+        assert order.service_order_phase.name == "AGUARDANDO_DEVOLUCAO"
+        assert order.data_finalizado is None

@@ -624,12 +624,21 @@ class TestPhaseTabCharacterization:
             "devolucao_vencida": _order(
                 client_person, attendant_user, "AGUARDANDO_DEVOLUCAO", devolucao_date=past
             ),
-            # Regra de hoje: evento passado atrasa mesmo com devolução futura.
-            "evento_passado": _order(
+            # A devolução vem dias depois do evento: com devolução futura, o
+            # evento passado não atrasa (antes atrasava).
+            "evento_passado_no_prazo": _order(
                 client_person,
                 attendant_user,
                 "AGUARDANDO_DEVOLUCAO",
                 devolucao_date=future,
+                event=evento_passado,
+                data_retirado=past,
+            ),
+            # Sem devolucao_date, o evento é a única referência.
+            "so_evento": _order(
+                client_person,
+                attendant_user,
+                "AGUARDANDO_DEVOLUCAO",
                 event=evento_passado,
                 data_retirado=past,
             ),
@@ -670,7 +679,7 @@ class TestPhaseTabCharacterization:
         return sorted(orders[k].id for k in keys)
 
     def test_atrasado_tab_is_the_same_in_v1_v2_and_counts(self, admin_client, orders):
-        expected = self._ids(orders, "devolucao_vencida", "evento_passado")
+        expected = self._ids(orders, "devolucao_vencida", "so_evento")
 
         v1 = admin_client.get("/api/v1/service-orders/phase/ATRASADO/")
         assert v1.status_code == 200, v1.data
@@ -682,12 +691,12 @@ class TestPhaseTabCharacterization:
 
         counts = admin_client.get("/api/v1/service-orders/phase-counts/")
         assert counts.data["ATRASADO"] == 2
-        assert counts.data["AGUARDANDO_DEVOLUCAO"] == 4
+        assert counts.data["AGUARDANDO_DEVOLUCAO"] == 5
 
     def test_atrasado_justificativa(self, admin_client, orders):
         expected = {
-            orders["devolucao_vencida"].id: None,
-            orders["evento_passado"].id: "Cliente ainda não devolveu (evento passou)",
+            orders["devolucao_vencida"].id: "Cliente ainda não devolveu",
+            orders["so_evento"].id: "Cliente ainda não devolveu (evento passou)",
         }
         v1 = admin_client.get("/api/v1/service-orders/phase/ATRASADO/")
         assert {o["id"]: o["justificativa_atraso"] for o in v1.data} == expected

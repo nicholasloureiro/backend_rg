@@ -39,6 +39,10 @@ from .phases import (
     IN_PROGRESS_PHASES,
     ORDER_TAB_PHASES,
     event_status,
+    is_late,
+    late_pickup_q,
+    late_reason,
+    late_return_q,
     orders_for_phase_tab,
 )
 
@@ -158,7 +162,11 @@ def _recalculated_remaining_payment():
 
 
 def _refuse_orders_with_past_event(today):
-    """Recusa OS PENDENTE/EM_PRODUCAO não retiradas cujo evento já passou."""
+    """Recusa OS PENDENTE/EM_PRODUCAO não retiradas cujo evento já passou.
+
+    OS com dinheiro recebido fica de fora: recusar esconderia um pagamento real;
+    cancelar (com crédito ou estorno) é decisão do atendente.
+    """
     refused_phase = ServiceOrderPhase.objects.filter(name="RECUSADA").first()
     if not refused_phase:
         return
@@ -167,7 +175,7 @@ def _refuse_orders_with_past_event(today):
         event__event_date__lt=today,
         data_retirado__isnull=True,
         service_order_phase__name__in=["PENDENTE", "EM_PRODUCAO"],
-    ).update(
+    ).exclude(advance_payment__gt=0).update(
         service_order_phase=refused_phase,
         justification_refusal="Cliente não retirou o produto",
         data_recusa=today,
@@ -177,11 +185,8 @@ def _refuse_orders_with_past_event(today):
 
 def _sync_awaiting_pickup_late_flag(phase, today):
     """Atualiza esta_atrasada de AGUARDANDO_RETIRADA só nas OS em que o valor muda."""
-    late = models.Q(retirada_date__lt=today) | models.Q(
-        event__event_date__lt=today, data_retirado__isnull=True
-    )
     orders = ServiceOrder.objects.filter(is_virtual=False, service_order_phase=phase)
-    late_ids = orders.filter(late).values("id")
+    late_ids = orders.filter(late_pickup_q(today)).values("id")
     orders.filter(id__in=late_ids, esta_atrasada=False).update(
         esta_atrasada=True, remaining_payment=_recalculated_remaining_payment()
     )
@@ -861,22 +866,21 @@ class ServiceOrderUpdateAPIView(APIView):
                     is_full_update = True
 
             if is_full_update and not is_draft:
-                # Vendas vão direto para FINALIZADO (não precisam de produção/retirada/devolução)
                 is_sale_order = service_order.service_type in ["Compra", "Venda"]
 
                 if is_sale_order:
-                    finalizado_phase, _ = ServiceOrderPhase.objects.get_or_create(
-                        name="FINALIZADO"
-                    )
-                    if service_order.service_order_phase:
-                        current_phase_name = service_order.service_order_phase.name
-                        if current_phase_name not in ["FINALIZADO", "RECUSADA"]:
-                            service_order.service_order_phase = finalizado_phase
-                            service_order.data_finalizado = date.today()
-                            # Don't auto-set data_retirado / data_devolvido: the product
-                            # was never physically retrieved or returned. If the ops flow
-                            # needs those, use mark-retrieved explicitly (item #10).
-                            service_order.save()
+                    # Venda pula a produção, mas a peça ainda não saiu da loja:
+                    # aguarda retirada, e a retirada (mark-retrieved) finaliza.
+                    if (
+                        service_order.service_order_phase
+                        and service_order.service_order_phase.name
+                        in ("PENDENTE", "EM_PRODUCAO")
+                    ):
+                        aguardando_retirada, _ = ServiceOrderPhase.objects.get_or_create(
+                            name="AGUARDANDO_RETIRADA"
+                        )
+                        service_order.service_order_phase = aguardando_retirada
+                        service_order.save()
                 else:
                     # Aluguel / Aluguel+Venda - mover para EM_PRODUCAO
                     em_producao_phase = ServiceOrderPhase.objects.filter(
@@ -1746,6 +1750,8 @@ class ServiceOrderMarkRetrievedAPIView(APIView):
                 )
 
             service_order.data_retirado = timezone.now()
+            # Retirou: o atraso de retirada acabou; a flag só vale em AGUARDANDO_RETIRADA.
+            service_order.esta_atrasada = False
 
             # Vendas não precisam de devolução — ir direto para FINALIZADO
             is_sale = service_order.service_type in ["Compra", "Venda"]
@@ -2605,9 +2611,6 @@ class ServiceOrderDashboardAPIView(APIView):
         """
         from django.db.models import Count, Q
 
-        # Fases "em atraso" (contagem por datas preenchidas)
-        atraso_phases = ["RECUSADA", "ATRASADO"]
-
         # Fases ativas para contagem
         active_phases = [
             "PENDENTE",
@@ -2616,23 +2619,18 @@ class ServiceOrderDashboardAPIView(APIView):
             "AGUARDANDO_DEVOLUCAO",
         ]
 
-        q_atraso = Q(service_order_phase__name__in=atraso_phases)
         q_active = Q(service_order_phase__name__in=active_phases)
+        # Mesmas regras da aba ATRASADO e do esta_atrasada dos payloads (phases.py);
+        # RECUSADA não é atraso e a flag gravada não é lida.
+        q_real = Q(is_virtual=False)
 
         counts = ServiceOrder.objects.aggregate(
-            # OS em atraso (fase ATRASADO ou RECUSADA com datas)
-            atraso_provas=Count("id", filter=q_atraso & Q(prova_date__isnull=False)),
-            atraso_retiradas=Count("id", filter=q_atraso & Q(retirada_date__isnull=False)),
-            atraso_devolucoes=Count("id", filter=q_atraso & Q(devolucao_date__isnull=False)),
-            # Também contar OS atrasadas pela flag esta_atrasada
-            flag_retiradas=Count(
-                "id",
-                filter=q_active & Q(esta_atrasada=True, retirada_date__lt=today),
+            # Não há regra de prova atrasada: só a fase legada ATRASADO conta.
+            atraso_provas=Count(
+                "id", filter=Q(service_order_phase__name="ATRASADO", prova_date__isnull=False)
             ),
-            flag_devolucoes=Count(
-                "id",
-                filter=q_active & Q(esta_atrasada=True, devolucao_date__lt=today),
-            ),
+            atraso_retiradas=Count("id", filter=q_real & late_pickup_q(today)),
+            atraso_devolucoes=Count("id", filter=q_real & late_return_q(today)),
             # OS de hoje
             hoje_provas=Count("id", filter=q_active & Q(prova_date=today)),
             hoje_retiradas=Count("id", filter=q_active & Q(retirada_date=today)),
@@ -2654,8 +2652,8 @@ class ServiceOrderDashboardAPIView(APIView):
         return {
             "em_atraso": {
                 "provas": counts["atraso_provas"],
-                "retiradas": counts["atraso_retiradas"] + counts["flag_retiradas"],
-                "devolucoes": counts["atraso_devolucoes"] + counts["flag_devolucoes"],
+                "retiradas": counts["atraso_retiradas"],
+                "devolucoes": counts["atraso_devolucoes"],
             },
             "hoje": {
                 "provas": counts["hoje_provas"],
@@ -2990,6 +2988,7 @@ class ServiceOrderListByPhaseAPIView(APIView):
             orders = (
                 orders_for_phase_tab(phase, today)
                 .select_related(
+                    "service_order_phase",
                     "renter",
                     "employee",
                     "attendant",
@@ -3001,27 +3000,7 @@ class ServiceOrderListByPhaseAPIView(APIView):
             )
 
             if phase.name == "AGUARDANDO_RETIRADA":
-                # Atualizar flag de atraso para cada OS
-                for order in orders:
-                    esta_atrasada = False
-
-                    # Verifica se passou da data de retirada
-                    if order.retirada_date and order.retirada_date < today:
-                        esta_atrasada = True
-
-                    # Verifica se o evento já passou e ainda não foi retirada
-                    if (
-                        order.event
-                        and order.event.event_date
-                        and order.event.event_date < today
-                        and not order.data_retirado
-                    ):
-                        esta_atrasada = True
-
-                    # Atualiza a flag se mudou
-                    if order.esta_atrasada != esta_atrasada:
-                        order.esta_atrasada = esta_atrasada
-                        order.save()
+                _sync_awaiting_pickup_late_flag(phase, today)
 
             data = []
             for order in orders:
@@ -3034,7 +3013,8 @@ class ServiceOrderListByPhaseAPIView(APIView):
                     "total_value": order.total_value,
                     "advance_payment": order.advance_payment,
                     "remaining_payment": order.remaining_payment,
-                    "esta_atrasada": order.esta_atrasada,
+                    # Calculado: a flag gravada só é mantida em AGUARDANDO_RETIRADA.
+                    "esta_atrasada": is_late(order, today),
                     "employee_name": order.employee.name if order.employee else "",
                     "attendant_name": order.attendant.name if order.attendant else "",
                     "order_date": order.order_date,
@@ -3061,45 +3041,9 @@ class ServiceOrderListByPhaseAPIView(APIView):
                     "event_name": order.event.name if order.event else None,
                 }
 
-                # Calcular justificativa do atraso para fase ATRASADO
-                if phase.name == "ATRASADO":
-                    # Para fase ATRASADO, determinar a justificativa baseada nas datas
-                    event_date = None
-                    if order.event and order.event.event_date:
-                        # Garantir que event_date seja datetime.date para comparação
-                        if hasattr(order.event.event_date, "date"):
-                            event_date = order.event.event_date.date()
-                        else:
-                            event_date = order.event.event_date
-
-                    if (
-                        order.devolucao_date
-                        and order.devolucao_date < today
-                        and event_date
-                        and event_date > today
-                    ):
-                        order_data["justificativa_atraso"] = (
-                            "Cliente ainda não devolveu"
-                        )
-                    elif (
-                        order.retirada_date
-                        and order.retirada_date < today
-                        and event_date
-                        and event_date > today
-                    ):
-                        order_data["justificativa_atraso"] = "Cliente não retirou"
-                    elif (
-                        order.data_devolvido is None
-                        and event_date
-                        and event_date < today
-                    ):
-                        order_data["justificativa_atraso"] = (
-                            "Cliente ainda não devolveu (evento passou)"
-                        )
-                    else:
-                        order_data["justificativa_atraso"] = None
-                else:
-                    order_data["justificativa_atraso"] = None
+                order_data["justificativa_atraso"] = (
+                    late_reason(order, today) if phase.name == "ATRASADO" else None
+                )
 
                 itens, acessorios = serialize_order_items(order)
 
@@ -3238,7 +3182,7 @@ class ServiceOrderPhaseCountsAPIView(APIView):
                 "Filtra ordens por data especifica. O campo filtrado depende da fase: "
                 "PENDENTE=order_date, EM_PRODUCAO=production_date, "
                 "AGUARDANDO_RETIRADA=retirada_date, AGUARDANDO_DEVOLUCAO=devolucao_date, "
-                "ATRASADO=retirada_date, FINALIZADO=data_finalizado, RECUSADA=data_recusa. "
+                "ATRASADO=devolucao_date, FINALIZADO=data_finalizado, RECUSADA=data_recusa. "
                 "Formato: YYYY-MM-DD"
             ),
             required=False,
@@ -3329,6 +3273,7 @@ class ServiceOrderListByPhaseV2APIView(APIView):
             orders_qs = (
                 orders_for_phase_tab(phase, today)
                 .select_related(
+                    "service_order_phase",
                     "renter",
                     "employee",
                     "attendant",
@@ -3404,7 +3349,8 @@ class ServiceOrderListByPhaseV2APIView(APIView):
                     'EM_PRODUCAO': 'production_date',
                     'AGUARDANDO_RETIRADA': 'retirada_date',
                     'AGUARDANDO_DEVOLUCAO': 'devolucao_date',
-                    'ATRASADO': 'retirada_date',
+                    # A aba ATRASADO é de devolução vencida.
+                    'ATRASADO': 'devolucao_date',
                     'FINALIZADO': 'data_finalizado',
                     'RECUSADA': 'data_recusa',
                 }
@@ -3451,7 +3397,8 @@ class ServiceOrderListByPhaseV2APIView(APIView):
                     "total_value": order.total_value,
                     "advance_payment": order.advance_payment,
                     "remaining_payment": order.remaining_payment,
-                    "esta_atrasada": order.esta_atrasada,
+                    # Calculado: a flag gravada só é mantida em AGUARDANDO_RETIRADA.
+                    "esta_atrasada": is_late(order, today),
                     "renter_role": order.renter_role,
                     "employee_name": order.employee.name if order.employee else "",
                     "order_date": order.order_date,
@@ -3478,43 +3425,9 @@ class ServiceOrderListByPhaseV2APIView(APIView):
                     "event_name": order.event.name if order.event else None,
                 }
 
-                # Calcular justificativa do atraso como no V1
-                if phase.name == "ATRASADO":
-                    event_date = None
-                    if order.event and order.event.event_date:
-                        if hasattr(order.event.event_date, "date"):
-                            event_date = order.event.event_date.date()
-                        else:
-                            event_date = order.event.event_date
-
-                    if (
-                        order.devolucao_date
-                        and order.devolucao_date < today
-                        and event_date
-                        and event_date > today
-                    ):
-                        order_data["justificativa_atraso"] = (
-                            "Cliente ainda não devolveu"
-                        )
-                    elif (
-                        order.retirada_date
-                        and order.retirada_date < today
-                        and event_date
-                        and event_date > today
-                    ):
-                        order_data["justificativa_atraso"] = "Cliente não retirou"
-                    elif (
-                        order.data_devolvido is None
-                        and event_date
-                        and event_date < today
-                    ):
-                        order_data["justificativa_atraso"] = (
-                            "Cliente ainda não devolveu (evento passou)"
-                        )
-                    else:
-                        order_data["justificativa_atraso"] = None
-                else:
-                    order_data["justificativa_atraso"] = None
+                order_data["justificativa_atraso"] = (
+                    late_reason(order, today) if phase.name == "ATRASADO" else None
+                )
 
                 itens, acessorios = serialize_order_items(order)
 
@@ -4995,7 +4908,8 @@ class EventUpdateAPIView(APIView):
             event = get_object_or_404(Event, id=event_id)
 
             serializer = EventUpdateSerializer(data=request.data)
-            serializer.is_valid(raise_exception=True)
+            if not serializer.is_valid():
+                return _invalid_payload(serializer.errors)
 
             # Atualizar apenas os campos fornecidos
             updated = False
@@ -5114,7 +5028,8 @@ class EventLinkServiceOrderAPIView(APIView):
         """Vincular ordem de serviço a um evento"""
         try:
             serializer = EventLinkServiceOrderSerializer(data=request.data)
-            serializer.is_valid(raise_exception=True)
+            if not serializer.is_valid():
+                return _invalid_payload(serializer.errors)
 
             service_order_id = serializer.validated_data["service_order_id"]
             event_id = serializer.validated_data["event_id"]
