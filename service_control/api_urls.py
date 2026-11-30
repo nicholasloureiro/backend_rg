@@ -39,6 +39,12 @@ from .api_views import (
     VirtualServiceOrderCreateAPIView,
     VirtualServiceOrderDeleteAPIView,
 )
+from .api_views_cancel import ServiceOrderCancelAPIView, ServiceOrderCancelPreviewAPIView
+from .api_views_reasons import (
+    ReasonDetailAPIView,
+    ReasonListCreateAPIView,
+    ReasonSummaryAPIView,
+)
 
 urlpatterns = [
     # Eventos
@@ -128,6 +134,31 @@ urlpatterns = [
         "service-orders/<int:order_id>/refuse/",
         ServiceOrderRefuseAPIView.as_view(),
         name="api_service_order_refuse",
+    ),
+    path(
+        "service-orders/<int:order_id>/cancel/",
+        ServiceOrderCancelAPIView.as_view(),
+        name="api_service_order_cancel",
+    ),
+    path(
+        "service-orders/<int:order_id>/cancel-preview/",
+        ServiceOrderCancelPreviewAPIView.as_view(),
+        name="api_service_order_cancel_preview",
+    ),
+    path(
+        "service-orders/reasons/",
+        ReasonListCreateAPIView.as_view(),
+        name="api_reasons",
+    ),
+    path(
+        "service-orders/reasons/summary/",
+        ReasonSummaryAPIView.as_view(),
+        name="api_reasons_summary",
+    ),
+    path(
+        "service-orders/reasons/<int:reason_id>/",
+        ReasonDetailAPIView.as_view(),
+        name="api_reason_detail",
     ),
     path(
         "service-orders/refusal-reasons/",

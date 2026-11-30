@@ -11,16 +11,32 @@ class ServiceOrderPhase(BaseModel):
 
 
 class RefusalReason(BaseModel):
-    """Motivos de recusa/cancelamento de ordens de serviço"""
+    """Motivos de recusa (cliente não fechou) e de cancelamento (venda desfeita)."""
 
-    name = models.CharField(
-        max_length=100, unique=True, help_text="Nome do motivo de recusa"
+    KIND_RECUSA = "RECUSA"
+    KIND_CANCELAMENTO = "CANCELAMENTO"
+    KIND_CHOICES = [
+        (KIND_RECUSA, "Recusa"),
+        (KIND_CANCELAMENTO, "Cancelamento"),
+    ]
+
+    # O mesmo nome (ex.: OUTROS) existe nas duas listas, por isso a unicidade é
+    # por (kind, name) e não mais só pelo nome.
+    name = models.CharField(max_length=100, help_text="Nome do motivo")
+    kind = models.CharField(
+        max_length=20, choices=KIND_CHOICES, default=KIND_RECUSA, help_text="Lista do motivo"
     )
+    # Excluir só desativa: OS antigas continuam apontando para o motivo.
+    is_active = models.BooleanField(default=True)
+    sort_order = models.PositiveIntegerField(default=0)
 
     class Meta:
         db_table = "refusal_reasons"
         verbose_name = "Motivo de Recusa"
         verbose_name_plural = "Motivos de Recusa"
+        constraints = [
+            models.UniqueConstraint(fields=["kind", "name"], name="unique_reason_kind_name")
+        ]
 
     def __str__(self):
         return self.name
@@ -148,6 +164,21 @@ class ServiceOrder(BaseModel):
         related_name="authorized_partnerships",
         help_text="Administrador que autorizou a parceria",
     )
+    data_cancelamento = models.DateField(
+        null=True, blank=True, help_text="Data em que a OS vendida foi cancelada"
+    )
+    # No cancelamento total_value passa a ser o dinheiro retido; o valor da venda
+    # fica aqui para relatório e para desfazer o cancelamento.
+    total_value_original = models.DecimalField(
+        max_digits=10, decimal_places=2, null=True, blank=True
+    )
+    multa_cancelamento = models.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        null=True,
+        blank=True,
+        help_text="Parte do valor retido que não virou crédito (multa da cláusula 3)",
+    )
 
     class Meta:
         db_table = "service_orders"
@@ -169,7 +200,7 @@ class ServiceOrder(BaseModel):
             self.devolucao_date
             and self.devolucao_date < today
             and self.service_order_phase
-            and self.service_order_phase.name not in ["FINALIZADO", "RECUSADA"]
+            and self.service_order_phase.name not in ["FINALIZADO", "RECUSADA", "CANCELADA"]
         )
 
     def is_hoje(self):
@@ -181,7 +212,7 @@ class ServiceOrder(BaseModel):
                 or self.devolucao_date == today
             )
             and self.service_order_phase
-            and self.service_order_phase.name not in ["FINALIZADO", "RECUSADA"]
+            and self.service_order_phase.name not in ["FINALIZADO", "RECUSADA", "CANCELADA"]
         )
 
     def is_proximos_10_dias(self):
@@ -190,7 +221,7 @@ class ServiceOrder(BaseModel):
         return (
             (self.devolucao_date and today < self.devolucao_date <= in_10)
             and self.service_order_phase
-            and self.service_order_phase.name not in ["FINALIZADO", "RECUSADA"]
+            and self.service_order_phase.name not in ["FINALIZADO", "RECUSADA", "CANCELADA"]
         )
 
     def tipo_evento(self):

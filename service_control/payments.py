@@ -220,6 +220,38 @@ def recompute_advance_payment(payment_details):
     return total
 
 
+def has_ledger(order):
+    details = order.payment_details
+    return isinstance(details, list) and any(isinstance(entry, dict) for entry in details)
+
+
+def net_paid(order):
+    """Valor pago líquido da OS (estornos descontados) como Decimal.
+
+    O livro é a fonte; OS antigas sem livro só têm advance_payment.
+    """
+    if has_ledger(order):
+        return recompute_advance_payment(order.payment_details).quantize(Decimal("0.01"))
+    return Decimal(str(order.advance_payment or 0)).quantize(Decimal("0.01"))
+
+
+def legacy_paid_entry(order):
+    """Lançamento de sinal que representa o valor pago de uma OS antiga sem livro.
+
+    Ao lançar o primeiro item no livro dessa OS (ex.: o estorno do cancelamento),
+    o Financeiro passa a ler só o livro; sem este lançamento o dinheiro recebido
+    sumiria do caixa. Mesma forma e dia que o Financeiro já mostrava.
+    """
+    entry = build_payment_entry(
+        Decimal(str(order.advance_payment or 0)),
+        _legacy_method(order),
+        "sinal",
+        data=order.order_date,
+    )
+    entry["legado"] = True
+    return entry
+
+
 def sinal_total(payment_details):
     """Soma dos lançamentos de tipo sinal."""
     total = Decimal("0")

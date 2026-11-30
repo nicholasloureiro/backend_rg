@@ -17,6 +17,28 @@ CLOSED_PHASES = (
     "FINALIZADO",
 )
 
+# Venda desfeita depois de fechada: o dinheiro retido segue como venda.
+CANCELLED = "CANCELADA"
+
+# Conversão e total vendido: a OS cancelada foi fechada (o total dela já é só o
+# dinheiro retido). Ticket médio usa CLOSED_PHASES, sem a cancelada.
+SOLD_PHASES = CLOSED_PHASES + (CANCELLED,)
+
+# Fases de onde a venda pode ser cancelada sem conferir pagamento.
+CANCELLABLE_PHASES = (
+    "EM_PRODUCAO",
+    "AGUARDANDO_RETIRADA",
+    "AGUARDANDO_DEVOLUCAO",
+)
+# Aqui só cancela quem pagou algo; sem dinheiro, o caminho é recusar.
+CANCELLABLE_IF_PAID_PHASES = ("PENDENTE", "RECUSADA")
+
+# OS que não prendem mais um evento: o evento conta como encerrado por elas.
+EVENT_FINISHED_PHASES = ("FINALIZADO", CANCELLED)
+
+# OS que tiram o evento da lista de eventos abertos (events/open).
+EVENT_CLOSED_PHASES = ("FINALIZADO", "RECUSADA", CANCELLED)
+
 # OS que ainda prende um evento passado em "POSSUI PENDÊNCIAS".
 IN_PROGRESS_PHASES = (
     "PENDENTE",
@@ -24,6 +46,9 @@ IN_PROGRESS_PHASES = (
     "AGUARDANDO_RETIRADA",
     "AGUARDANDO_DEVOLUCAO",
 )
+
+# Justificativa gravada pela recusa automática (evento passou e não retirou).
+AUTO_REFUSAL_JUSTIFICATION = "Cliente não retirou o produto"
 
 # Fases das abas de /ordens; ATRASADO é derivada de AGUARDANDO_DEVOLUCAO.
 ORDER_TAB_PHASES = [
@@ -33,6 +58,7 @@ ORDER_TAB_PHASES = [
     "AGUARDANDO_DEVOLUCAO",
     "ATRASADO",
     "RECUSADA",
+    CANCELLED,
     "FINALIZADO",
 ]
 

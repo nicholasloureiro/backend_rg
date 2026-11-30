@@ -8,6 +8,7 @@ from decimal import Decimal
 
 from django.utils.dateparse import parse_date
 
+from .cancellation import CancellationError, undo_cancellation
 from .order_items import drop_overlong_entries, replace_order_items, serialize_order_items
 from .order_update import (
     OrderUpdateError,
@@ -25,6 +26,7 @@ from .payments import (
     is_readable_payment_date,
     iter_transactions,
     move_sinal_entries_to_date,
+    net_paid,
     normalize_payment_method,
     normalize_payment_timestamp,
     parse_parcelas,
@@ -36,9 +38,13 @@ from .payments import (
     sinal_total,
 )
 from .phases import (
-    CLOSED_PHASES,
+    AUTO_REFUSAL_JUSTIFICATION,
+    CANCELLED,
+    EVENT_CLOSED_PHASES,
+    EVENT_FINISHED_PHASES,
     IN_PROGRESS_PHASES,
     ORDER_TAB_PHASES,
+    SOLD_PHASES,
     event_status,
     is_late,
     late_pickup_q,
@@ -183,7 +189,7 @@ def _refuse_orders_with_past_event(today):
         service_order_phase__name__in=["PENDENTE", "EM_PRODUCAO"],
     ).exclude(advance_payment__gt=0).update(
         service_order_phase=refused_phase,
-        justification_refusal="Cliente não retirou o produto",
+        justification_refusal=AUTO_REFUSAL_JUSTIFICATION,
         data_recusa=today,
         remaining_payment=_recalculated_remaining_payment(),
     )
@@ -199,6 +205,15 @@ def _sync_awaiting_pickup_late_flag(phase, today):
     orders.filter(esta_atrasada=True).exclude(id__in=late_ids).update(
         esta_atrasada=False, remaining_payment=_recalculated_remaining_payment()
     )
+
+
+def _cancellation_fields(order):
+    """Campos do cancelamento nos payloads de OS (nulos quando não foi cancelada)."""
+    return {
+        "data_cancelamento": order.data_cancelamento,
+        "total_value_original": order.total_value_original,
+        "multa_cancelamento": order.multa_cancelamento,
+    }
 
 
 def _empty_order_client_data(order):
@@ -902,6 +917,7 @@ class ServiceOrderUpdateAPIView(APIView):
                             "AGUARDANDO_DEVOLUCAO",
                             "FINALIZADO",
                             "RECUSADA",
+                            CANCELLED,
                         ]:
                             service_order.service_order_phase = em_producao_phase
                             service_order.production_date = date.today()
@@ -1274,6 +1290,7 @@ class ServiceOrderDetailAPIView(APIView):
                 "production_date": order.production_date,
                 "data_recusa": order.data_recusa,
                 "data_finalizado": order.data_finalizado,
+                **_cancellation_fields(order),
                 "client": client_data,
                 "justification_refusal": order.justification_refusal,
                 "event_date": (
@@ -1524,10 +1541,26 @@ class ServiceOrderRefuseAPIView(APIView):
                 )
 
             try:
-                refusal_reason = RefusalReason.objects.get(id=reason_id)
-            except RefusalReason.DoesNotExist:
+                refusal_reason = RefusalReason.objects.get(
+                    id=reason_id, kind=RefusalReason.KIND_RECUSA, is_active=True
+                )
+            except (RefusalReason.DoesNotExist, ValueError, TypeError):
                 return Response(
                     {"error": "Motivo de recusa inválido."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            # Recusa é o cliente que não fechou; com dinheiro recebido a venda
+            # existiu e o caminho é o cancelamento (crédito/estorno/multa).
+            paid = net_paid(service_order)
+            if paid > 0:
+                return Response(
+                    {
+                        "error": (
+                            f"Esta OS tem pagamento registrado (R$ {paid}). Use o "
+                            "cancelamento da OS para gerar crédito ou estorno."
+                        )
+                    },
                     status=status.HTTP_400_BAD_REQUEST,
                 )
 
@@ -1615,7 +1648,10 @@ class RefusalReasonsListAPIView(APIView):
             from .models import RefusalReason
             from .serializers import RefusalReasonSerializer
 
-            reasons = RefusalReason.objects.all().order_by("name")
+            # Rota antiga das telas de recusa: só a lista de recusa, só ativos.
+            reasons = RefusalReason.objects.filter(
+                kind=RefusalReason.KIND_RECUSA, is_active=True
+            ).order_by("sort_order", "name", "id")
             serializer = RefusalReasonSerializer(reasons, many=True)
 
             return Response(serializer.data)
@@ -1973,6 +2009,8 @@ class ServiceOrderReturnToPendingAPIView(APIView):
 
             # Registrar resgate se estava RECUSADA
             was_recusada = service_order.service_order_phase.name == "RECUSADA"
+            # Cancelada já contou como venda no dia dela: não é resgate, não muda de dia.
+            was_cancelled = service_order.service_order_phase.name == CANCELLED
 
             # Retornar para pendente
             service_order.service_order_phase = pendente_phase
@@ -2000,7 +2038,10 @@ class ServiceOrderReturnToPendingAPIView(APIView):
                             # Re-estampado: a volta da migração 0037 não o devolve ao dia antigo.
                             entry.pop("data_original", None)
 
-            service_order.save()
+            with transaction.atomic():
+                if was_cancelled:
+                    undo_cancellation(service_order)
+                service_order.save()
 
             return Response(
                 {
@@ -2014,6 +2055,8 @@ class ServiceOrderReturnToPendingAPIView(APIView):
                 {"error": "Ordem de serviço não encontrada"},
                 status=status.HTTP_404_NOT_FOUND,
             )
+        except CancellationError as error:
+            return Response({"error": error.message}, status=error.status_code)
         except Exception as e:
             return Response(
                 {"error": f"Erro ao retornar OS para pendente: {str(e)}"},
@@ -2103,7 +2146,8 @@ class ServiceOrderDashboardAPIView(APIView):
     permission_classes = [IsAuthenticated]
 
     # Fases consideradas "fechadas/convertidas" (OS confirmadas)
-    FASES_FECHADAS = CLOSED_PHASES
+    # Venda cancelada conta como fechada: o total dela já é só o valor retido.
+    FASES_FECHADAS = SOLD_PHASES
 
     def get(self, request):
         """Dashboard analítico completo com métricas de ordens de serviço"""
@@ -2698,12 +2742,14 @@ class ServiceOrderDashboardAPIView(APIView):
             "pendentes": phases_map.get("PENDENTE", []),
             "em_producao": phases_map.get("EM_PRODUCAO", []),
             "recusadas": phases_map.get("RECUSADA", []),
+            "canceladas": phases_map.get(CANCELLED, []),
             "aguardando_retirada": phases_map.get("AGUARDANDO_RETIRADA", []),
             "aguardando_devolucao": phases_map.get("AGUARDANDO_DEVOLUCAO", []),
             "finalizadas": phases_map.get("FINALIZADO", []),
             "total_pendentes": len(phases_map.get("PENDENTE", [])),
             "total_em_producao": len(phases_map.get("EM_PRODUCAO", [])),
             "total_recusadas": len(phases_map.get("RECUSADA", [])),
+            "total_canceladas": len(phases_map.get(CANCELLED, [])),
             "total_do_dia": today_orders.count(),
         }
         return result
@@ -2869,13 +2915,9 @@ class ServiceOrderAttendantMetricsAPIView(APIView):
                     # Taxa de conversão
                     # Considera sucesso: OS que foram retiradas (AGUARDANDO_DEVOLUCAO),
                     # aguardando retirada (confirmadas), em produção ou finalizadas
+                    # A venda cancelada também foi fechada (mesma regra do dashboard).
                     sucesso = orders.filter(
-                        service_order_phase__name__in=[
-                            "FINALIZADO",
-                            "AGUARDANDO_DEVOLUCAO",
-                            "AGUARDANDO_RETIRADA",
-                            "EM_PRODUCAO",
-                        ]
+                        service_order_phase__name__in=SOLD_PHASES
                     ).count()
                     taxa_conversao = round(
                         (
@@ -3032,6 +3074,7 @@ class ServiceOrderListByPhaseAPIView(APIView):
                     "production_date": order.production_date,
                     "data_recusa": order.data_recusa,
                     "data_finalizado": order.data_finalizado,
+                    **_cancellation_fields(order),
                     "client": client_data,
                     "justification_refusal": order.justification_refusal,
                     "justification_reason": (
@@ -3190,7 +3233,8 @@ class ServiceOrderPhaseCountsAPIView(APIView):
                 "Filtra ordens por data especifica. O campo filtrado depende da fase: "
                 "PENDENTE=order_date, EM_PRODUCAO=production_date, "
                 "AGUARDANDO_RETIRADA=retirada_date, AGUARDANDO_DEVOLUCAO=devolucao_date, "
-                "ATRASADO=devolucao_date, FINALIZADO=data_finalizado, RECUSADA=data_recusa. "
+                "ATRASADO=devolucao_date, FINALIZADO=data_finalizado, RECUSADA=data_recusa, "
+                "CANCELADA=data_cancelamento. "
                 "Formato: YYYY-MM-DD"
             ),
             required=False,
@@ -3361,6 +3405,7 @@ class ServiceOrderListByPhaseV2APIView(APIView):
                     'ATRASADO': 'devolucao_date',
                     'FINALIZADO': 'data_finalizado',
                     'RECUSADA': 'data_recusa',
+                    CANCELLED: 'data_cancelamento',
                 }
                 date_field = date_field_map.get(phase_name)
                 if date_field:
@@ -3416,6 +3461,7 @@ class ServiceOrderListByPhaseV2APIView(APIView):
                     "production_date": order.production_date,
                     "data_recusa": order.data_recusa,
                     "data_finalizado": order.data_finalizado,
+                    **_cancellation_fields(order),
                     "client": client_data,
                     "justification_refusal": order.justification_refusal,
                     "justification_reason": (
@@ -4176,6 +4222,14 @@ class ServiceOrderChangePhaseAPIView(APIView):
                 else None
             )
 
+            if target_phase_name == CANCELLED and old_phase_name != CANCELLED:
+                # Cancelar mexe em total, estorno e crédito: só pelo cancelamento.
+                return Response(
+                    {"error": "Para cancelar a OS use o cancelamento (cancel/), não a troca de fase."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            leaving_cancelled = old_phase_name == CANCELLED and target_phase_name != CANCELLED
+
             # Limpar campos de timestamp relevantes quando voltando de fase
             if target_phase_name in ["PENDENTE"]:
                 service_order.production_date = None
@@ -4202,7 +4256,10 @@ class ServiceOrderChangePhaseAPIView(APIView):
                 service_order.data_finalizado = None
 
             service_order.service_order_phase = target_phase
-            service_order.save()
+            with transaction.atomic():
+                if leaving_cancelled:
+                    undo_cancellation(service_order)
+                service_order.save()
 
             return Response(
                 {
@@ -4213,6 +4270,8 @@ class ServiceOrderChangePhaseAPIView(APIView):
                 }
             )
 
+        except CancellationError as error:
+            return Response({"error": error.message}, status=error.status_code)
         except Exception as e:
             return Response(
                 {"error": f"Erro ao alterar fase: {str(e)}"},
@@ -4277,6 +4336,7 @@ class ServiceOrderListByClientAPIView(APIView):
                     "devolucao_date": order.devolucao_date,
                     "data_recusa": order.data_recusa,
                     "data_finalizado": order.data_finalizado,
+                    **_cancellation_fields(order),
                     "justification_refusal": order.justification_refusal,
                     "phase": (
                         order.service_order_phase.name
@@ -4482,7 +4542,8 @@ class ServiceOrderPlanilhaAPIView(APIView):
 
     permission_classes = [IsAuthenticated]
 
-    CONFIRMED_PHASES = set(CLOSED_PHASES)
+    # Venda cancelada é fechamento "SIM" e entra no total vendido pelo valor retido.
+    CONFIRMED_PHASES = set(SOLD_PHASES)
 
     def _build_row(self, order, pag_date, pag_amount, pag_method, pag_tipo):
         """Build a single planilha row from an order + payment entry."""
@@ -5001,7 +5062,7 @@ class EventOpenListAPIView(APIView):
         responses={200: EventSerializer(many=True)},
     )
     def get(self, request):
-        finalizadas = ["FINALIZADO", "RECUSADA"]
+        finalizadas = list(EVENT_CLOSED_PHASES)
         eventos_ids = (
             ServiceOrder.objects.filter(
                 event__isnull=False,
@@ -5178,7 +5239,9 @@ class EventListWithStatusAPIView(APIView):
                 orders_total=models.Count("service_orders"),
                 orders_finished=models.Count(
                     "service_orders",
-                    filter=models.Q(service_orders__service_order_phase__name="FINALIZADO"),
+                    filter=models.Q(
+                        service_orders__service_order_phase__name__in=EVENT_FINISHED_PHASES
+                    ),
                 ),
                 orders_in_progress=models.Count(
                     "service_orders",
@@ -5364,7 +5427,7 @@ class EventDetailAPIView(APIView):
         counts = service_orders.aggregate(
             total=models.Count("id"),
             finished=models.Count(
-                "id", filter=models.Q(service_order_phase__name="FINALIZADO")
+                "id", filter=models.Q(service_order_phase__name__in=EVENT_FINISHED_PHASES)
             ),
             in_progress=models.Count(
                 "id",

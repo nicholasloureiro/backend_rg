@@ -1,0 +1,260 @@
+"""Cancelamento de OS já vendida (fase CANCELADA) e a volta dele.
+
+RECUSADA é o cliente que não fechou; CANCELADA é a venda desfeita depois de
+fechada. No cancelamento total_value passa a ser o dinheiro que a loja segurou
+(pago − estorno): é isso que segue contando como venda. O valor da venda fica em
+total_value_original para relatório e para desfazer o cancelamento.
+
+Contrato, cláusula 3: o dinheiro não volta em espécie, vira crédito por 12 meses;
+cancelando a menos de 30 dias da retirada, a loja retém multa de 50% do total e só
+o resto vira crédito. Estorno em dinheiro continua possível, mas só por
+administrador.
+"""
+
+from decimal import Decimal, InvalidOperation
+
+from django.db import transaction
+from django.shortcuts import get_object_or_404
+from django.utils import timezone
+
+from .models import RefusalReason, ServiceOrder, ServiceOrderPhase
+from .order_update import requester_is_admin
+from .payments import (
+    PaymentLedgerError,
+    append_methods,
+    build_payment_entry,
+    has_ledger,
+    is_readable_payment_date,
+    legacy_paid_entry,
+    net_paid,
+    normalize_payment_method,
+    recompute_advance_payment,
+)
+from .phases import CANCELLABLE_IF_PAID_PHASES, CANCELLABLE_PHASES, CANCELLED
+from .vouchers import default_expiry
+
+FINE_PERCENT = 50
+FINE_WINDOW_DAYS = 30
+CENTS = Decimal("0.01")
+
+PAYMENT_DATE_ERROR = "Data do estorno inválida. Use AAAA-MM-DD ou data e hora ISO."
+
+
+class CancellationError(Exception):
+    """Cancelamento recusado; a mensagem vai para o usuário."""
+
+    def __init__(self, message, status_code=400):
+        super().__init__(message)
+        self.message = message
+        self.status_code = status_code
+
+
+def _money(value):
+    return float(Decimal(value).quantize(CENTS))
+
+
+def _parse_amount(raw, field_label):
+    """Decimal >= 0 a partir do que veio no payload; None quando ausente."""
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, bool):
+        raise CancellationError(f"{field_label} inválido.")
+    try:
+        amount = Decimal(str(raw))
+    except (InvalidOperation, TypeError, ValueError):
+        raise CancellationError(f"{field_label} inválido.") from None
+    if not amount.is_finite() or amount < 0:
+        raise CancellationError(f"{field_label} não pode ser negativo.")
+    return amount.quantize(CENTS)
+
+
+def _parse_bool(raw, default):
+    if raw is None:
+        return default
+    if isinstance(raw, str):
+        return raw.strip().lower() not in ("false", "0", "nao", "não", "")
+    return bool(raw)
+
+
+def cancel_preview(order, today):
+    """Sugestão da cláusula 3 para a tela de cancelamento; não grava nada."""
+    paid = max(net_paid(order), Decimal("0"))
+    total = Decimal(str(order.total_value or 0))
+    days = (order.retirada_date - today).days if order.retirada_date else None
+    percent = FINE_PERCENT if days is not None and days < FINE_WINDOW_DAYS else 0
+    fine = min((total * percent / 100).quantize(CENTS), paid)
+    return {
+        "valor_pago": _money(paid),
+        "total_value": _money(total),
+        "retirada_date": order.retirada_date,
+        "dias_ate_retirada": days,
+        "multa_percentual": percent,
+        "multa_sugerida": _money(fine),
+        "voucher_sugerido": _money(max(paid - fine, Decimal("0"))),
+        "voucher_expira_em": default_expiry(today),
+    }
+
+
+def _check_phase(order, paid):
+    phase = order.service_order_phase.name if order.service_order_phase else None
+    if phase in CANCELLABLE_PHASES:
+        return
+    if phase in CANCELLABLE_IF_PAID_PHASES and paid > 0:
+        return
+    if phase == CANCELLED:
+        raise CancellationError("OS já está cancelada.")
+    if phase in CANCELLABLE_IF_PAID_PHASES:
+        raise CancellationError(
+            "OS sem pagamento registrado não é cancelada: use a recusa."
+        )
+    raise CancellationError(
+        f"OS não pode ser cancelada na fase atual ({phase or 'sem fase'})."
+    )
+
+
+def _cancellation_reason(reason_id):
+    if reason_id in (None, ""):
+        raise CancellationError("Motivo do cancelamento é obrigatório.")
+    try:
+        reason_pk = int(reason_id)
+    except (TypeError, ValueError):
+        raise CancellationError("Motivo do cancelamento inválido.") from None
+    reason = RefusalReason.objects.filter(
+        id=reason_pk, kind=RefusalReason.KIND_CANCELAMENTO, is_active=True
+    ).first()
+    if reason is None:
+        raise CancellationError("Motivo do cancelamento inválido.")
+    return reason
+
+
+def _parse_estorno(raw, user, paid):
+    """(valor, forma, data, motivo) do estorno; valor 0 quando não há estorno."""
+    if raw in (None, ""):
+        return Decimal("0"), None, None, None
+    if not isinstance(raw, dict):
+        raise CancellationError("Estorno deve ser um objeto com valor e forma de pagamento.")
+    amount = _parse_amount(raw.get("amount"), "Valor do estorno") or Decimal("0")
+    if amount == 0:
+        return amount, None, None, None
+    if not requester_is_admin(user):
+        raise CancellationError(
+            "Apenas administradores podem lançar estorno no cancelamento.", status_code=403
+        )
+    method = normalize_payment_method(raw.get("forma_pagamento"))
+    if not method:
+        raise CancellationError("Informe a forma de pagamento do estorno.")
+    if method == "voucher":
+        raise CancellationError("Estorno não pode ser lançado em voucher.")
+    data = raw.get("data")
+    if data not in (None, "") and not is_readable_payment_date(data):
+        raise CancellationError(PAYMENT_DATE_ERROR)
+    if amount > paid:
+        raise CancellationError(
+            f"Valor do estorno (R$ {amount}) maior que o valor pago (R$ {paid})."
+        )
+    motivo = (raw.get("motivo") or "").strip() or "Cancelamento da OS"
+    return amount, method, data, motivo
+
+
+def cancel_order(order_id, data, user, today=None, issue_voucher=None):
+    """Cancela a OS e devolve o resumo do cancelamento.
+
+    `issue_voucher(order, amount, user, today)` cria o crédito do cliente; a
+    regra do valor fica aqui, a criação do voucher fica com quem o conhece.
+    """
+    today = today or timezone.localdate()
+    with transaction.atomic():
+        order = get_object_or_404(
+            ServiceOrder.objects.select_for_update().select_related("service_order_phase"),
+            id=order_id,
+        )
+        paid = net_paid(order)
+        _check_phase(order, paid)
+        reason = _cancellation_reason(data.get("reason_id"))
+        justification = (data.get("justification") or "").strip() or None
+        paid_for_refund = max(paid, Decimal("0"))
+        estorno, method, estorno_date, motivo = _parse_estorno(
+            data.get("estorno"), user, paid_for_refund
+        )
+        available = paid_for_refund - estorno
+
+        generate_voucher = _parse_bool(data.get("generate_voucher"), True)
+        voucher_amount = _parse_amount(data.get("voucher_amount"), "Valor do voucher")
+        if voucher_amount is not None and voucher_amount > available:
+            raise CancellationError(
+                f"Valor do voucher (R$ {voucher_amount}) maior que o valor retido "
+                f"(R$ {available})."
+            )
+        if not generate_voucher:
+            voucher_amount = Decimal("0")
+        elif voucher_amount is None:
+            voucher_amount = available
+
+        estorno_entry = None
+        if estorno > 0:
+            details = list(order.payment_details or [])
+            if not has_ledger(order) and (order.advance_payment or 0) > 0:
+                details = [legacy_paid_entry(order)]
+            try:
+                estorno_entry = build_payment_entry(
+                    estorno, method, "estorno", data=estorno_date, motivo=motivo
+                )
+            except PaymentLedgerError as error:
+                raise CancellationError(str(error)) from None
+            # Marca o estorno do cancelamento: o resumo de motivos soma só estes.
+            estorno_entry["cancelamento"] = True
+            details.append(estorno_entry)
+            order.payment_details = details
+            order.payment_method = append_methods(order.payment_method, [estorno_entry])
+
+        retained = paid - estorno
+        order.advance_payment = (
+            recompute_advance_payment(order.payment_details) if has_ledger(order) else retained
+        )
+        if order.total_value_original is None:
+            order.total_value_original = order.total_value
+        order.total_value = max(retained, Decimal("0"))
+        order.multa_cancelamento = max(available - voucher_amount, Decimal("0"))
+        order.data_cancelamento = today
+        order.justification_reason = reason
+        order.justification_refusal = justification
+        order.service_order_phase, _ = ServiceOrderPhase.objects.get_or_create(name=CANCELLED)
+        order.esta_atrasada = False
+        order.date_canceled = timezone.now()
+        order.canceled_by = user
+        order.save()
+
+        voucher = None
+        if voucher_amount > 0 and issue_voucher is not None:
+            voucher = issue_voucher(order, voucher_amount, user, today)
+
+    return {
+        "success": True,
+        "phase": CANCELLED,
+        "valor_pago": _money(paid),
+        "valor_estornado": _money(estorno),
+        "valor_retido": _money(retained),
+        "multa_retida": _money(order.multa_cancelamento),
+        "estorno_entry": estorno_entry,
+        "voucher": voucher,
+        "data_cancelamento": order.data_cancelamento,
+        "total_value": _money(order.total_value),
+        "total_value_original": _money(order.total_value_original or 0),
+    }
+
+
+def undo_cancellation(order):
+    """Tira a OS de CANCELADA: volta o total da venda e limpa o cancelamento.
+
+    O estorno lançado fica no livro: aquele dinheiro saiu do caixa de verdade.
+    Não grava; quem chama decide a nova fase e salva.
+    """
+    if order.total_value_original is not None:
+        order.total_value = order.total_value_original
+    order.total_value_original = None
+    order.data_cancelamento = None
+    order.multa_cancelamento = None
+    order.justification_reason = None
+    order.justification_refusal = None
+    order.date_canceled = None
+    order.canceled_by = None

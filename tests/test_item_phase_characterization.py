@@ -746,9 +746,11 @@ class TestHelperModules:
             "AGUARDANDO_DEVOLUCAO",
             "FINALIZADO",
         )
-        assert api_views.ServiceOrderDashboardAPIView.FASES_FECHADAS == phases.CLOSED_PHASES
+        # Venda cancelada conta como fechada na conversão e no total vendido.
+        assert phases.SOLD_PHASES == phases.CLOSED_PHASES + ("CANCELADA",)
+        assert api_views.ServiceOrderDashboardAPIView.FASES_FECHADAS == phases.SOLD_PHASES
         assert api_views.ServiceOrderPlanilhaAPIView.CONFIRMED_PHASES == set(
-            phases.CLOSED_PHASES
+            phases.SOLD_PHASES
         )
 
     def test_strict_replace_rolls_back_when_an_entry_fails(

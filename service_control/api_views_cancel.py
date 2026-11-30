@@ -1,0 +1,68 @@
+"""Endpoints de cancelamento de OS vendida (cancel/ e cancel-preview/)."""
+
+from django.shortcuts import get_object_or_404
+from django.utils import timezone
+from drf_spectacular.types import OpenApiTypes
+from drf_spectacular.utils import extend_schema
+from rest_framework import status
+from rest_framework.permissions import IsAuthenticated
+from rest_framework.response import Response
+from rest_framework.views import APIView
+
+from .cancellation import CancellationError, cancel_order, cancel_preview
+from .models import ServiceOrder
+
+
+def _issue_voucher(order, amount, user, today):
+    """Crédito do cliente gerado no cancelamento (ligado quando os vouchers existem)."""
+    return None
+
+
+@extend_schema(
+    tags=["service-orders"],
+    summary="Cancelar OS vendida",
+    description=(
+        "Move a OS para CANCELADA. total_value passa a ser o valor retido "
+        "(pago − estorno) e o valor da venda fica em total_value_original. Aceito em "
+        "EM_PRODUCAO, AGUARDANDO_RETIRADA, AGUARDANDO_DEVOLUCAO e, com pagamento, "
+        "PENDENTE/RECUSADA. Estorno > 0 exige ADMINISTRADOR. Corpo: {reason_id, "
+        "justification?, estorno?: {amount, forma_pagamento, data?, motivo?}, "
+        "generate_voucher? (padrão true), voucher_amount? (0..retido)}."
+    ),
+    request=OpenApiTypes.OBJECT,
+    responses={200: OpenApiTypes.OBJECT},
+)
+class ServiceOrderCancelAPIView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, order_id):
+        data = request.data if isinstance(request.data, dict) else {}
+        try:
+            result = cancel_order(
+                order_id,
+                data,
+                request.user,
+                today=timezone.localdate(),
+                issue_voucher=_issue_voucher,
+            )
+        except CancellationError as error:
+            return Response({"error": error.message}, status=error.status_code)
+        return Response(result)
+
+
+@extend_schema(
+    tags=["service-orders"],
+    summary="Prévia do cancelamento (cláusula 3)",
+    description=(
+        "Valor pago, dias até a retirada e a multa sugerida: 50% do total quando "
+        "faltam menos de 30 dias para a retirada, limitada ao valor pago; o resto é "
+        "o voucher sugerido, válido por 12 meses."
+    ),
+    responses={200: OpenApiTypes.OBJECT},
+)
+class ServiceOrderCancelPreviewAPIView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, order_id):
+        order = get_object_or_404(ServiceOrder, id=order_id)
+        return Response(cancel_preview(order, timezone.localdate()), status=status.HTTP_200_OK)
