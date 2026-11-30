@@ -16,7 +16,22 @@ from .models import (
     ServiceOrderItem,
     ServiceOrderPhase,
 )
+from .order_items import ACCESSORY_TEXT_LIMITS, ITEM_TEXT_LIMITS, MAX_CONJUNTO
 from .payments import is_readable_payment_date
+
+# LANGUAGE_CODE do projeto é en-us; as mensagens que chegam ao atendente vão em pt-BR.
+TEXT_ERRORS = {
+    "max_length": "Use no máximo {max_length} caracteres.",
+    "required": "Este campo é obrigatório.",
+    "blank": "Este campo não pode ficar em branco.",
+    "invalid": "Texto inválido.",
+}
+INTEGER_ERRORS = {
+    "invalid": "Informe um número inteiro.",
+    "min_value": "O valor mínimo é {min_value}.",
+    "max_value": "O valor máximo é {max_value}.",
+    "max_string_length": "Número grande demais.",
+}
 
 
 class ServiceOrderPhaseSerializer(serializers.ModelSerializer):
@@ -357,48 +372,70 @@ class FrontendOrderItemSerializer(serializers.Serializer):
     """Serializer para itens de roupa do payload do frontend"""
 
     tipo = serializers.CharField(
+        max_length=ITEM_TEXT_LIMITS["tipo"],
+        error_messages=TEXT_ERRORS,
         help_text="Tipo do produto (paleto, camisa, calca, etc)"
     )
     numero = serializers.CharField(
+        max_length=ITEM_TEXT_LIMITS["numero"],
+        error_messages=TEXT_ERRORS,
         required=False,
         allow_blank=True,
         allow_null=True,
         help_text="Número/tamanho do item",
     )
     cor = serializers.CharField(
+        max_length=ITEM_TEXT_LIMITS["cor"],
+        error_messages=TEXT_ERRORS,
         required=False, allow_blank=True, allow_null=True, help_text="Cor do produto"
     )
     manga = serializers.CharField(
+        max_length=ITEM_TEXT_LIMITS["manga"],
+        error_messages=TEXT_ERRORS,
         required=False, allow_blank=True, allow_null=True, help_text="Tamanho da manga"
     )
     marca = serializers.CharField(
+        max_length=ITEM_TEXT_LIMITS["marca"],
+        error_messages=TEXT_ERRORS,
         required=False, allow_blank=True, allow_null=True, help_text="Marca do produto"
     )
     ajuste = serializers.CharField(
+        max_length=ITEM_TEXT_LIMITS["ajuste"],
+        error_messages=TEXT_ERRORS,
         required=False, allow_blank=True, allow_null=True, help_text="Ajuste necessário"
     )
     extras = serializers.CharField(
+        max_length=ITEM_TEXT_LIMITS["extras"],
+        error_messages=TEXT_ERRORS,
         required=False,
         allow_blank=True,
         allow_null=True,
         help_text="Informações extras",
     )
     cintura = serializers.CharField(
+        max_length=ITEM_TEXT_LIMITS["cintura"],
+        error_messages=TEXT_ERRORS,
         required=False,
         allow_blank=True,
         allow_null=True,
         help_text="Tamanho da cintura",
     )
     perna = serializers.CharField(
+        max_length=ITEM_TEXT_LIMITS["perna"],
+        error_messages=TEXT_ERRORS,
         required=False,
         allow_blank=True,
         allow_null=True,
         help_text="Comprimento da perna",
     )
     ajuste_cintura = serializers.CharField(
+        max_length=ITEM_TEXT_LIMITS["ajuste_cintura"],
+        error_messages=TEXT_ERRORS,
         required=False, allow_blank=True, allow_null=True, help_text="Ajuste da cintura"
     )
     ajuste_comprimento = serializers.CharField(
+        max_length=ITEM_TEXT_LIMITS["ajuste_comprimento"],
+        error_messages=TEXT_ERRORS,
         required=False,
         allow_blank=True,
         allow_null=True,
@@ -407,28 +444,46 @@ class FrontendOrderItemSerializer(serializers.Serializer):
     venda = serializers.BooleanField(
         required=False, default=False, help_text="Indica se o item foi vendido"
     )
+    conjunto = serializers.IntegerField(
+        required=False,
+        allow_null=True,
+        min_value=1,
+        max_value=MAX_CONJUNTO,
+        error_messages=INTEGER_ERRORS,
+        help_text="Traje ao qual a peça pertence (1, 2, ...); padrão 1",
+    )
 
 
 class FrontendAccessorySerializer(serializers.Serializer):
     """Serializer para acessórios do payload do frontend"""
 
-    tipo = serializers.CharField(help_text="Tipo do acessório")
+    tipo = serializers.CharField(
+        max_length=ACCESSORY_TEXT_LIMITS["tipo"],
+        error_messages=TEXT_ERRORS,help_text="Tipo do acessório")
     cor = serializers.CharField(
+        max_length=ACCESSORY_TEXT_LIMITS["cor"],
+        error_messages=TEXT_ERRORS,
         required=False, allow_blank=True, allow_null=True, help_text="Cor do acessório"
     )
     numero = serializers.CharField(
+        max_length=ACCESSORY_TEXT_LIMITS["numero"],
+        error_messages=TEXT_ERRORS,
         required=False,
         allow_blank=True,
         allow_null=True,
         help_text="Número/tamanho do acessório",
     )
     descricao = serializers.CharField(
+        max_length=ACCESSORY_TEXT_LIMITS["descricao"],
+        error_messages=TEXT_ERRORS,
         required=False,
         allow_blank=True,
         allow_null=True,
         help_text="Descrição do acessório",
     )
     marca = serializers.CharField(
+        max_length=ACCESSORY_TEXT_LIMITS["marca"],
+        error_messages=TEXT_ERRORS,
         required=False,
         allow_blank=True,
         allow_null=True,
@@ -439,6 +494,14 @@ class FrontendAccessorySerializer(serializers.Serializer):
     )
     venda = serializers.BooleanField(
         required=False, default=False, help_text="Indica se o acessório foi vendido"
+    )
+    conjunto = serializers.IntegerField(
+        required=False,
+        allow_null=True,
+        min_value=1,
+        max_value=MAX_CONJUNTO,
+        error_messages=INTEGER_ERRORS,
+        help_text="Traje ao qual a peça pertence (1, 2, ...); padrão 1",
     )
 
 
@@ -477,6 +540,7 @@ class FrontendPaymentItemSerializer(serializers.Serializer):
         allow_null=True,
         min_value=1,
         max_value=24,
+        error_messages=INTEGER_ERRORS,
         help_text="Número de parcelas (guardado só para crédito)",
     )
 

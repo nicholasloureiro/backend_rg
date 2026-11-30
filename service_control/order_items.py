@@ -15,6 +15,34 @@ from .models import ServiceOrderItem
 CLOTHING_TYPES = ("paleto", "camisa", "calca", "colete")
 # Product.tipo do estoque vem da planilha, com acento.
 STOCK_CLOTHING_TYPES = ("paleto", "camisa", "calça", "colete")
+# Todo o resto (gravata, sapato, suspensorio, cinto, lenco, passante, meia) é
+# acessório: a classificação é por exclusão para um tipo novo não sumir da OS.
+
+# Tamanho máximo de cada campo de texto do formulário, igual à coluna onde ele é
+# gravado. O serializer recusa (400) e o rascunho pula a entrada: estourar a
+# coluna no meio da troca apagaria os itens antigos sem gravar os novos.
+# Descrição/extras são TextField; 1000 é o teto de bom senso para o formulário.
+ITEM_TEXT_LIMITS = {
+    "tipo": 20,
+    "numero": 50,
+    "cor": 50,
+    "manga": 50,
+    "marca": 100,
+    "ajuste": 255,
+    "extras": 1000,
+    "cintura": 50,
+    "perna": 50,
+    "ajuste_cintura": 255,
+    "ajuste_comprimento": 255,
+}
+ACCESSORY_TEXT_LIMITS = {
+    "tipo": 20,
+    "cor": 50,
+    "numero": 50,
+    "descricao": 1000,
+    "marca": 100,
+}
+MAX_CONJUNTO = 32767  # PositiveSmallIntegerField
 
 
 def _serialize_temporary(item, temp_product):
@@ -121,6 +149,7 @@ def serialize_order_items(order):
     items__temporary_product / items__product feito por quem chama.
     """
     buckets = {"itens": [], "acessorios": []}
+    # Meta.ordering (conjunto, position, id) vale também para o prefetch.
     for item in order.items.all():
         if item.temporary_product:
             bucket, payload = _serialize_temporary(item, item.temporary_product)
@@ -129,8 +158,39 @@ def serialize_order_items(order):
         else:
             # Produto apagado (SET_NULL): não há o que mostrar.
             continue
-        buckets[bucket].append(payload)
+        buckets[bucket].append({"id": item.id, "conjunto": item.conjunto, **payload})
     return buckets["itens"], buckets["acessorios"]
+
+
+def _too_long(entry, limits):
+    for field, limit in limits.items():
+        value = entry.get(field)
+        if isinstance(value, str) and len(value.strip()) > limit:
+            return True
+    return False
+
+
+def drop_overlong_entries(itens, acessorios):
+    """Rascunho: tira as entradas com texto maior que a coluna. Devolve (itens, acessorios, quantas saíram)."""
+    dropped = 0
+    kept = []
+    for entries, limits in ((itens, ITEM_TEXT_LIMITS), (acessorios, ACCESSORY_TEXT_LIMITS)):
+        if not isinstance(entries, list):
+            kept.append(entries)
+            continue
+        survivors = [e for e in entries if not (isinstance(e, dict) and _too_long(e, limits))]
+        dropped += len(entries) - len(survivors)
+        kept.append(survivors)
+    return kept[0], kept[1], dropped
+
+
+def _conjunto(entry):
+    """conjunto do item; o serializer já validou no estrito, o rascunho cai para 1."""
+    try:
+        value = int(entry.get("conjunto") or 1)
+    except (TypeError, ValueError):
+        return 1
+    return value if 1 <= value <= MAX_CONJUNTO else 1
 
 
 def _clean_field(value):
@@ -141,7 +201,7 @@ def _clean_field(value):
     return value
 
 
-def _create_item(order, item, tipo, user):
+def _create_item(order, item, tipo, user, position):
     temp_product = TemporaryProduct.objects.create(
         product_type=tipo,
         size=_clean_field(item.get("numero")),
@@ -163,11 +223,13 @@ def _create_item(order, item, tipo, user):
         temporary_product=temp_product,
         adjustment_needed=bool(_clean_field(item.get("ajuste"))),
         adjustment_notes=_clean_field(item.get("ajuste")),
+        conjunto=_conjunto(item),
+        position=position,
         created_by=user,
     )
 
 
-def _create_accessory(order, acessorio, tipo, user):
+def _create_accessory(order, acessorio, tipo, user, position):
     temp_product = TemporaryProduct.objects.create(
         product_type=tipo,
         size=_clean_field(acessorio.get("numero")),
@@ -181,6 +243,8 @@ def _create_accessory(order, acessorio, tipo, user):
     ServiceOrderItem.objects.create(
         service_order=order,
         temporary_product=temp_product,
+        conjunto=_conjunto(acessorio),
+        position=position,
         created_by=user,
     )
 
@@ -206,20 +270,23 @@ def replace_order_items(order, itens, acessorios, user, strict):
     # com os novos pela metade.
     with transaction.atomic():
         order.items.all().delete()
+        # Posição corre pelas duas listas: o colete vem com os acessórios mas é
+        # mostrado com os itens, e precisa de uma posição que não colida.
+        position = 0
         for creator, entries in (
             (_create_item, itens),
             (_create_accessory, acessorios),
         ):
-            if strict:
-                for entry in entries or []:
-                    creator(order, entry, entry["tipo"], user)
-                continue
-            for entry in entries:
+            for entry in entries or []:
+                position += 1
+                if strict:
+                    creator(order, entry, entry["tipo"], user, position - 1)
+                    continue
                 try:
                     # Savepoint próprio: o erro de uma entrada não envenena a
                     # transação das outras.
                     with transaction.atomic():
-                        creator(order, entry, entry.get("tipo", ""), user)
+                        creator(order, entry, entry.get("tipo", ""), user, position - 1)
                 except Exception:
                     pass
     return True

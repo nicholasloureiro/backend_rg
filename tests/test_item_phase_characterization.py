@@ -4,7 +4,7 @@ event-status helpers out of api_views.py.
 
 They pin today's output — not the desired one. A later stage that changes a rule
 (late rules, event status, item ids/conjunto) must change the golden here on
-purpose, in the same commit.
+purpose, in the same commit. Item id and conjunto were added that way.
 
 Given a legacy OS with temporary and stock items
 When it is read through detail, V1 phase list, V2 phase list and client history
@@ -254,8 +254,24 @@ def legacy_order(db, client_person, attendant_user):
 
 
 def _assert_golden(ordem_servico):
-    assert ordem_servico["itens"] == GOLDEN_ITENS
-    assert ordem_servico["acessorios"] == GOLDEN_ACESSORIOS
+    # Stage 2 (feat(items)) acrescentou id e conjunto a cada item, de propósito:
+    # o id varia por execução, então é conferido contra o banco e retirado.
+    rows = ordem_servico["itens"] + ordem_servico["acessorios"]
+    ids = [row["id"] for row in rows]
+    assert len(set(ids)) == len(ids)
+    assert set(ids) == set(
+        ServiceOrderItem.objects.filter(id__in=ids).values_list("id", flat=True)
+    )
+
+    def without_id(entries):
+        return [{k: v for k, v in e.items() if k != "id"} for e in entries]
+
+    assert without_id(ordem_servico["itens"]) == [
+        {"conjunto": 1, **golden} for golden in GOLDEN_ITENS
+    ]
+    assert without_id(ordem_servico["acessorios"]) == [
+        {"conjunto": 1, **golden} for golden in GOLDEN_ACESSORIOS
+    ]
 
 
 class TestItemReadPaths:

@@ -188,21 +188,23 @@ class TemporaryProduct(BaseModel):
         ("cinto", "Cinto"),
         ("lenco", "Lenço"),
         ("passante", "Passante"),
+        ("meia", "Meia"),
     ]
 
     product_type = models.CharField(max_length=20, choices=PRODUCT_TYPE_CHOICES)
-    size = models.CharField(max_length=10, null=True, blank=True)
-    sleeve_length = models.CharField(max_length=10, null=True, blank=True)
-    leg_length = models.CharField(max_length=10, null=True, blank=True)
-    waist_size = models.CharField(max_length=10, null=True, blank=True)
-    collar_size = models.CharField(max_length=10, null=True, blank=True)
+    # 50: atendentes anotam medidas como "48 (ajustar p/ 46)"; 10 cortava a OS.
+    size = models.CharField(max_length=50, null=True, blank=True)
+    sleeve_length = models.CharField(max_length=50, null=True, blank=True)
+    leg_length = models.CharField(max_length=50, null=True, blank=True)
+    waist_size = models.CharField(max_length=50, null=True, blank=True)
+    collar_size = models.CharField(max_length=50, null=True, blank=True)
     color = models.CharField(max_length=50, null=True, blank=True)
     brand = models.CharField(max_length=100, null=True, blank=True)
     fabric = models.CharField(max_length=100, null=True, blank=True)
-    description = models.CharField(max_length=255, null=True, blank=True)
+    description = models.TextField(null=True, blank=True)
     # Novos campos para acessórios
     extensor = models.BooleanField(default=False, null=True, blank=True)
-    extras = models.CharField(max_length=255, null=True, blank=True)
+    extras = models.TextField(null=True, blank=True)
     # Campo para indicar se foi vendido
     venda = models.BooleanField(
         default=False, null=True, blank=True, help_text="Indica se o item foi vendido"

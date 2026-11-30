@@ -239,9 +239,15 @@ class ServiceOrderItem(BaseModel):
     adjustment_needed = models.BooleanField(default=False)
     adjustment_value = models.IntegerField(null=True)
     adjustment_notes = models.CharField(max_length=255, null=True, blank=True)
+    # Um cliente pode levar mais de um traje na mesma OS (ex.: casamento e
+    # recepção); `conjunto` agrupa as peças de cada traje e `position` guarda a
+    # ordem em que o atendente as lançou, para a OS impressa sair igual à tela.
+    conjunto = models.PositiveSmallIntegerField(default=1)
+    position = models.PositiveIntegerField(default=0)
 
     class Meta:
         db_table = "service_order_items"
+        ordering = ["conjunto", "position", "id"]
 
     def __str__(self):
         prod_desc = self.product if self.product else self.temporary_product
