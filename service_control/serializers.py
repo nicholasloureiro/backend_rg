@@ -204,7 +204,7 @@ class ServiceOrderClientSerializer(serializers.Serializer):
     nome = serializers.CharField(help_text="Nome do cliente")
     cpf = serializers.CharField(help_text="CPF do cliente", allow_null=True, allow_blank=True)
     is_infant = serializers.BooleanField(
-        help_text="Se True, cliente é infantil e CPF é um placeholder INFANT-xxx"
+        help_text="Se True, cliente é infantil e CPF é um identificador CRIANCA-xxx"
     )
     telefones = serializers.ListField(
         child=serializers.CharField(), help_text="Lista de telefones"
@@ -580,7 +580,7 @@ class FrontendClientSerializer(serializers.Serializer):
     is_infant = serializers.BooleanField(
         required=False,
         default=False,
-        help_text="Se True, cliente é infantil e CPF não é obrigatório. Um placeholder INFANT-xxx será gerado."
+        help_text="Se True, cliente é infantil e CPF não é obrigatório. Um identificador CRIANCA-xxx será gerado."
     )
     email = serializers.EmailField(
         help_text="Email do cliente", required=False, allow_blank=True, allow_null=True

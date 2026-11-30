@@ -2,8 +2,6 @@
 Views API para o app accounts
 """
 
-import re
-
 from django.contrib.auth import authenticate
 from django.contrib.auth.models import User
 from django.core.paginator import Paginator, EmptyPage
@@ -19,7 +17,7 @@ from rest_framework_simplejwt.tokens import RefreshToken
 from rest_framework_simplejwt.views import TokenRefreshView
 
 from .models import City, Person, PersonsAdresses, PersonsContacts, PersonType
-from .utils import validate_cpf
+from .utils import format_cpf, is_placeholder_cpf, normalize_cpf, validate_cpf
 from .serializers import (
     ClientListSerializer,
     ClientRegisterSerializer,
@@ -102,8 +100,8 @@ class LoginAPIView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        # Limpar CPF de pontos e traços
-        username = re.sub(r"\D", "", username)
+        # O login é o CPF; aceita com máscara ou como número.
+        username = normalize_cpf(username)
 
         user = authenticate(request, username=username, password=password)
 
@@ -289,8 +287,8 @@ class RegisterAPIView(APIView):
         password = request.data.get("password")
         password_confirm = request.data.get("password_confirm")
         name = request.data.get("name")
-        cpf = request.data.get("cpf")
-        email = request.data.get("email", "").strip()
+        cpf = normalize_cpf(request.data.get("cpf"))
+        email = (request.data.get("email") or "").strip()
         phone = request.data.get("phone")
 
         # Tratar email vazio como None
@@ -303,13 +301,11 @@ class RegisterAPIView(APIView):
             errors["password_error"] = "As senhas não coincidem."
         if User.objects.filter(username=username).exists():
             errors["username_error"] = "Nome de usuário já está em uso."
-        if Person.objects.filter(cpf=cpf).exists():
-            errors["cpf_error"] = "CPF já cadastrado."
-
-        cpf = re.sub(r"\D", "", cpf)
-
-        if len(cpf) != 11:
+        # Normaliza antes de procurar: "529.982.247-25" e "52998224725" são o mesmo CPF.
+        if not validate_cpf(cpf):
             errors["cpf_error"] = "CPF inválido."
+        elif Person.objects.filter(cpf=cpf).exists():
+            errors["cpf_error"] = "CPF já cadastrado."
 
         if errors:
             return Response({"errors": errors}, status=status.HTTP_400_BAD_REQUEST)
@@ -831,7 +827,7 @@ class ClientRegisterAPIView(APIView):
 
             validated_data = serializer.validated_data
             nome = validated_data.get("nome")
-            cpf = validated_data.get("cpf", "").replace(".", "").replace("-", "")
+            cpf = normalize_cpf(validated_data.get("cpf"))
             email = validated_data.get("email", "")
             telefone = validated_data.get("telefone")
 
@@ -976,14 +972,22 @@ class ClientSearchAPIView(APIView):
 
     def get(self, request):
         """Busca cliente por CPF"""
-        cpf = request.GET.get("cpf", "").replace(".", "").replace("-", "")
+        cpf_raw = request.GET.get("cpf", "")
 
-        if not cpf:
+        if not cpf_raw.strip():
             return Response(
                 {"error": "CPF é obrigatório"}, status=status.HTTP_400_BAD_REQUEST
             )
 
+        # Cliente infantil é localizado pelo identificador, que não é só dígitos.
+        if is_placeholder_cpf(cpf_raw):
+            cpf = cpf_raw.strip().upper()
+        else:
+            cpf = normalize_cpf(cpf_raw)
+
         try:
+            if not cpf:
+                raise Person.DoesNotExist
             person = Person.objects.get(cpf=cpf)
 
             # Buscar contato mais recente baseado em date_created
@@ -1496,6 +1500,78 @@ class ClientDeleteAPIView(APIView):
             )
 
 
+@extend_schema(
+    tags=["accounts"],
+    summary="Conferir CPF",
+    description=(
+        "Confere os dígitos do CPF e informa se já existe cadastro. Responde sempre 200, "
+        "para o formulário avisar enquanto o atendente digita."
+    ),
+    parameters=[
+        OpenApiParameter(
+            name="cpf",
+            type=OpenApiTypes.STR,
+            location=OpenApiParameter.QUERY,
+            description="CPF com ou sem máscara",
+            required=False,
+        )
+    ],
+    responses={
+        200: {
+            "type": "object",
+            "properties": {
+                "valid": {"type": "boolean"},
+                "normalized": {"type": "string"},
+                "formatted": {"type": "string"},
+                "exists": {"type": "boolean"},
+                "person": {
+                    "type": "object",
+                    "nullable": True,
+                    "properties": {
+                        "id": {"type": "integer"},
+                        "name": {"type": "string"},
+                        "is_infant": {"type": "boolean"},
+                    },
+                },
+                "message": {"type": "string"},
+            },
+        }
+    },
+)
+class ClientValidateCPFAPIView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        cpf_raw = request.GET.get("cpf", "")
+        cpf = "" if is_placeholder_cpf(cpf_raw) else normalize_cpf(cpf_raw)
+        valid = validate_cpf(cpf)
+        person = Person.objects.filter(cpf=cpf).first() if valid else None
+
+        if not cpf_raw.strip():
+            message = "Informe o CPF."
+        elif not valid:
+            message = "CPF inválido. Verifique os dígitos."
+        elif person:
+            message = f"CPF já cadastrado para {person.name}."
+        else:
+            message = "CPF válido."
+
+        return Response(
+            {
+                "valid": valid,
+                "normalized": cpf,
+                "formatted": format_cpf(cpf),
+                "exists": person is not None,
+                "person": (
+                    {"id": person.id, "name": person.name, "is_infant": person.is_infant}
+                    if person
+                    else None
+                ),
+                "message": message,
+            }
+        )
+
+
 class ClientUpdateCPFAPIView(APIView):
     """Editar CPF de cliente (admin only)"""
 
@@ -1519,7 +1595,7 @@ class ClientUpdateCPFAPIView(APIView):
                     status=status.HTTP_404_NOT_FOUND,
                 )
 
-            new_cpf = (request.data.get("cpf", "") or "").replace(".", "").replace("-", "").strip()
+            new_cpf = normalize_cpf(request.data.get("cpf"))
             if not validate_cpf(new_cpf):
                 return Response(
                     {"error": "CPF inválido. Verifique os dígitos."},

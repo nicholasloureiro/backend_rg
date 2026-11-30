@@ -3,7 +3,6 @@ Views API para o app service_control
 """
 
 import logging
-import uuid
 from datetime import date, timedelta
 from decimal import Decimal
 
@@ -32,7 +31,12 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from accounts.models import City, Person, PersonsAdresses, PersonsContacts, PersonType
-from accounts.utils import validate_cpf
+from accounts.utils import (
+    is_placeholder_cpf,
+    new_placeholder_cpf,
+    normalize_cpf,
+    validate_cpf,
+)
 
 from .models import (
     Event,
@@ -274,7 +278,7 @@ class ServiceOrderCreateAPIView(APIView):
                 "cliente": request.data.get("cliente_nome"),
                 "telefone": request.data.get("telefone"),
                 "email": request.data.get("email", ""),
-                "cpf": request.data.get("cpf", "").replace(".", "").replace("-", ""),
+                "cpf": normalize_cpf(request.data.get("cpf")),
                 "atendente": request.data.get("atendente"),
                 "origem": request.data.get("origem"),
                 "data_evento": request.data.get("data_evento"),
@@ -596,33 +600,48 @@ class ServiceOrderUpdateAPIView(APIView):
                 is_infant = cliente_data.get("is_infant", False)
                 current_renter = service_order.renter
 
-                # Se cliente atual já é infant, ou se is_infant=True no request, CPF não é obrigatório
-                client_is_infant = is_infant or (current_renter and current_renter.is_infant)
+                current_is_infant = bool(current_renter and current_renter.is_infant)
+                client_is_infant = is_infant or current_is_infant
 
-                # CPF é obrigatório no update da OS, exceto para clientes infant
-                cpf_raw = cliente_data.get("cpf", "") or ""
-                cpf_limpo = cpf_raw.replace(".", "").replace("-", "").strip()
+                # O identificador de criança (CRIANCA-/INFANT-) devolvido pelo
+                # formulário não é um CPF: lido como dígitos, viraria um número
+                # qualquer.
+                cpf_raw = cliente_data.get("cpf")
+                cpf_limpo = "" if is_placeholder_cpf(cpf_raw) else normalize_cpf(cpf_raw)
+                cpf_valido = validate_cpf(cpf_limpo)
 
-                if not client_is_infant and (not cpf_limpo or not validate_cpf(cpf_limpo)):
+                # CPF é obrigatório no update da OS, exceto para clientes infant.
+                # Um CPF digitado errado é recusado mesmo para criança, a não ser
+                # que o formulário diga que ela segue sem CPF.
+                cpf_faltando = not cpf_limpo and not client_is_infant
+                cpf_errado = bool(cpf_limpo) and not cpf_valido and not is_infant
+                if cpf_faltando or cpf_errado:
                     return Response(
                         {"error": "CPF inválido. Verifique os dígitos do CPF do cliente."},
                         status=status.HTTP_400_BAD_REQUEST,
                     )
 
-                # Se marcando como infant agora, gerar UUID placeholder
-                if is_infant and not (current_renter and current_renter.is_infant):
-                    cpf_limpo = f"CRIANCA-{uuid.uuid4().hex[:12].upper()}"
-
-                # Se forneceu CPF real para um cliente infant, permite atualizar para não-infant
-                if cpf_limpo and len(cpf_limpo) == 11 and current_renter and current_renter.is_infant:
-                    # Convertendo de infant para cliente normal com CPF real
-                    is_infant = False
+                if is_infant and not current_is_infant:
+                    # Marcando como infant agora: gera o identificador
+                    cpf_limpo = new_placeholder_cpf()
+                    cpf_valido = False
+                elif current_is_infant:
+                    if cpf_valido:
+                        # CPF real para um cliente infant: passa a cliente normal
+                        is_infant = False
+                    elif not current_renter.cpf:
+                        # Rascunho marcou a criança sem gerar identificador; gravar
+                        # cpf="" quebraria no UNIQUE a partir da segunda criança.
+                        cpf_limpo = new_placeholder_cpf()
+                        is_infant = True
+                    else:
+                        cpf_limpo = ""
 
                 pessoa_temporaria = current_renter and not current_renter.cpf
 
                 # Verificar se o CPF informado já existe em outra pessoa (exceto CPF de infant)
                 existing_person_with_cpf = None
-                if cpf_limpo and not cpf_limpo.startswith("INFANT-"):
+                if cpf_valido:
                     existing_person_with_cpf = Person.objects.filter(cpf=cpf_limpo).first()
 
                 if pessoa_temporaria:
@@ -700,7 +719,7 @@ class ServiceOrderUpdateAPIView(APIView):
                         # Cliente infant existente - atualizar dados
                         if cliente_data.get("nome"):
                             current_renter.name = cliente_data["nome"].upper()
-                        if cpf_limpo and len(cpf_limpo) == 11:
+                        if cpf_valido:
                             # CPF real fornecido - converter de infant para normal
                             current_renter.cpf = cpf_limpo
                             current_renter.is_infant = False
@@ -977,16 +996,46 @@ class ServiceOrderUpdateAPIView(APIView):
                 strict=False,
             )
 
-            # Cliente (sem validação de CPF, sem merge)
+            # Cliente (sem merge). O rascunho nunca falha por causa do CPF: avisa
+            # e deixa o cadastro como estava, para o atendente corrigir antes de
+            # finalizar em vez de descobrir o erro no último passo.
+            warnings = []
             if service_order.renter:
                 renter = service_order.renter
                 if cliente_data.get("nome"):
                     renter.name = cliente_data["nome"].upper()
-                # CPF — salvar sem validação algorítmica
-                cpf_raw = cliente_data.get("cpf", "") or ""
-                cpf_limpo = cpf_raw.replace(".", "").replace("-", "").strip()
-                if cpf_limpo and not renter.cpf:
-                    renter.cpf = cpf_limpo
+                cpf_raw = cliente_data.get("cpf")
+                cpf_informado = cpf_raw not in (None, "") and not is_placeholder_cpf(cpf_raw)
+                if cpf_informado:
+                    cpf_limpo = normalize_cpf(cpf_raw)
+                    cpf_valido = validate_cpf(cpf_limpo)
+                    dono = (
+                        Person.objects.filter(cpf=cpf_limpo).exclude(id=renter.id).first()
+                        if cpf_valido
+                        else None
+                    )
+                    if not cpf_valido:
+                        warnings.append(
+                            {
+                                "code": "cpf_invalido",
+                                "field": "cpf",
+                                "message": "CPF inválido. Verifique os dígitos antes de finalizar a OS.",
+                            }
+                        )
+                    elif dono:
+                        warnings.append(
+                            {
+                                "code": "cpf_ja_cadastrado",
+                                "field": "cpf",
+                                "message": (
+                                    f"CPF já cadastrado para {dono.name}. Ao finalizar, "
+                                    "a OS será vinculada a esse cliente."
+                                ),
+                                "person": {"id": dono.id, "name": dono.name},
+                            }
+                        )
+                    elif not renter.cpf:
+                        renter.cpf = cpf_limpo
                 if cliente_data.get("is_infant"):
                     renter.is_infant = True
                 renter.save()
@@ -1043,7 +1092,11 @@ class ServiceOrderUpdateAPIView(APIView):
             service_order.save()
 
             return Response(
-                {"success": True, "message": "Rascunho salvo com sucesso"},
+                {
+                    "success": True,
+                    "message": "Rascunho salvo com sucesso",
+                    "warnings": warnings,
+                },
             )
 
         except Exception as e:
@@ -4802,13 +4855,14 @@ class ServiceOrderPreTriageAPIView(APIView):
         """Criação de pré-ordem de serviço pela recepção ou administrador"""
         try:
             data = request.data
-            cpf_raw = data.get("cpf", "") or ""
-            cpf = cpf_raw.replace(".", "").replace("-", "").strip()
+            cpf_raw = data.get("cpf")
+            cpf_informado = cpf_raw not in (None, "") and not is_placeholder_cpf(cpf_raw)
+            cpf = normalize_cpf(cpf_raw) if cpf_informado else ""
             is_infant = data.get("is_infant", False)
 
             # CPF é opcional na triagem - se fornecido, deve ser válido
             # Se is_infant=True, CPF não é necessário (será gerado automaticamente)
-            if cpf and not is_infant and not validate_cpf(cpf):
+            if cpf_informado and not is_infant and not validate_cpf(cpf):
                 return Response(
                     {"error": "CPF inválido. Verifique os dígitos ou deixe em branco."},
                     status=status.HTTP_400_BAD_REQUEST,
@@ -4818,7 +4872,7 @@ class ServiceOrderPreTriageAPIView(APIView):
 
             # Se is_infant=True, gerar UUID placeholder para CPF
             if is_infant:
-                cpf = f"CRIANCA-{uuid.uuid4().hex[:12].upper()}"
+                cpf = new_placeholder_cpf()
                 person = Person.objects.create(
                     name=data.get("cliente_nome", "").upper(),
                     cpf=cpf,

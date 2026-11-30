@@ -12,6 +12,7 @@ from .api_views import (
     ClientRegisterAPIView,
     ClientSearchAPIView,
     ClientUpdateCPFAPIView,
+    ClientValidateCPFAPIView,
     EmployeeListAPIView,
     EmployeeRegisterAPIView,
     EmployeeToggleStatusAPIView,
@@ -65,6 +66,11 @@ urlpatterns = [
     ),
     path("clients/list/", ClientListAPIView.as_view(), name="api_client_list"),
     path("clients/search/", ClientSearchAPIView.as_view(), name="api_client_search"),
+    path(
+        "clients/validate-cpf/",
+        ClientValidateCPFAPIView.as_view(),
+        name="api_client_validate_cpf",
+    ),
     path("clients/<int:person_id>/", ClientDetailAPIView.as_view(), name="api_client_detail"),
     path(
         "clients/<int:person_id>/delete/",
