@@ -16,6 +16,7 @@ from .models import (
     ServiceOrderItem,
     ServiceOrderPhase,
 )
+from .payments import is_readable_payment_date
 
 
 class ServiceOrderPhaseSerializer(serializers.ModelSerializer):
@@ -457,6 +458,36 @@ class FrontendPaymentItemSerializer(serializers.Serializer):
         allow_blank=True,
         help_text="Forma de pagamento (credito, dinheiro, etc)",
     )
+    id = serializers.CharField(
+        required=False,
+        allow_null=True,
+        allow_blank=True,
+        max_length=64,
+        help_text="Id do lançamento já gravado (mantém id e data na reconciliação)",
+    )
+    data = serializers.CharField(
+        required=False,
+        allow_null=True,
+        allow_blank=True,
+        max_length=64,
+        help_text="Data (AAAA-MM-DD) ou data e hora ISO de um lançamento novo",
+    )
+    parcelas = serializers.IntegerField(
+        required=False,
+        allow_null=True,
+        min_value=1,
+        max_value=24,
+        help_text="Número de parcelas (guardado só para crédito)",
+    )
+
+    def validate_data(self, value):
+        if value in (None, ""):
+            return None
+        if not is_readable_payment_date(value):
+            raise serializers.ValidationError(
+                "Data inválida. Use AAAA-MM-DD ou data e hora ISO."
+            )
+        return value
 
 
 class FrontendSignalSerializer(serializers.Serializer):
@@ -540,6 +571,35 @@ class FrontendOrderServiceSerializer(serializers.Serializer):
     )
     pagamento = FrontendPaymentSerializer(
         required=False, help_text="Dados de pagamento"
+    )
+    is_partnership = serializers.BooleanField(
+        required=False,
+        allow_null=True,
+        help_text="OS de parceria (só administrador altera; permite valor zero)",
+    )
+    partnership_type = serializers.CharField(
+        required=False,
+        allow_null=True,
+        allow_blank=True,
+        max_length=50,
+        help_text="Tipo de parceria: PARCERIA ou LINK",
+    )
+    partnership_authorized_by_id = serializers.IntegerField(
+        required=False,
+        allow_null=True,
+        help_text="Administrador que autorizou (padrão: quem marca a parceria)",
+    )
+    observacoes = serializers.CharField(
+        required=False,
+        allow_null=True,
+        allow_blank=True,
+        trim_whitespace=False,
+        help_text="Observações da OS (null mantém, vazio apaga)",
+    )
+    event_id = serializers.IntegerField(
+        required=False,
+        allow_null=True,
+        help_text="Evento vinculado (null desvincula; ausente mantém)",
     )
 
 

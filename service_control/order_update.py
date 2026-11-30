@@ -1,0 +1,254 @@
+"""Regras do PUT service-orders/<id>/update/ que valem para o estrito e o rascunho.
+
+A gravação estrita devolve o erro ao usuário; o rascunho nunca falha e converte o
+mesmo erro em aviso. Por isso cada regra levanta OrderUpdateError com um `code`
+estável, e quem chama decide se é 4xx ou warning.
+"""
+
+from decimal import Decimal
+
+from accounts.models import Person
+
+from .models import Event, ServiceOrder
+from .payments import (
+    PaymentLedgerError,
+    is_readable_payment_date,
+    payment_methods_string,
+    recompute_advance_payment,
+    reconcile_sinal_entries,
+    to_amount,
+)
+
+ADMIN_TYPE = "ADMINISTRADOR"
+PARTNERSHIP_TYPES = tuple(
+    key for key, _ in ServiceOrder._meta.get_field("partnership_type").choices
+)
+DEFAULT_PARTNERSHIP_TYPE = "PARCERIA"
+MAX_PARCELAS = 24
+
+
+class OrderUpdateError(Exception):
+    def __init__(self, message, code, status_code=400):
+        super().__init__(message)
+        self.message = message
+        self.code = code
+        self.status_code = status_code
+
+    def as_warning(self):
+        return {"code": self.code, "message": self.message}
+
+
+def requester_is_admin(user):
+    person = getattr(user, "person", None)
+    person_type = getattr(person, "person_type", None)
+    return bool(person_type and person_type.type == ADMIN_TYPE)
+
+
+def apply_partnership(order, os_data, user):
+    """Aplica is_partnership / partnership_type / partnership_authorized_by_id.
+
+    Só administrador muda a parceria. O formulário de qualquer um reenvia
+    is_partnership=false e partnership_type="" a cada gravação; vindo de quem não
+    é admin isso não é intenção de desfazer, então é ignorado. Só a tentativa de
+    marcar uma OS que ainda não é parceria é recusada.
+    """
+    keys = ("is_partnership", "partnership_type", "partnership_authorized_by_id")
+    if not any(key in os_data for key in keys):
+        return
+
+    wants = os_data.get("is_partnership")
+    if not requester_is_admin(user):
+        if wants and not order.is_partnership:
+            raise OrderUpdateError(
+                "Apenas administradores podem marcar a OS como parceria.",
+                code="parceria_requer_admin",
+                status_code=403,
+            )
+        return
+
+    target = order.is_partnership if wants is None else bool(wants)
+    if not target:
+        order.is_partnership = False
+        order.partnership_type = None
+        order.partnership_authorized_by = None
+        return
+
+    raw_type = os_data.get("partnership_type")
+    if raw_type in (None, "") or not str(raw_type).strip():
+        partnership_type = order.partnership_type or DEFAULT_PARTNERSHIP_TYPE
+    else:
+        partnership_type = str(raw_type).strip().upper()
+        if partnership_type not in PARTNERSHIP_TYPES:
+            raise OrderUpdateError(
+                "Tipo de parceria inválido. Use PARCERIA ou LINK.",
+                code="parceria_tipo_invalido",
+            )
+
+    authorizer = order.partnership_authorized_by
+    authorizer_id = os_data.get("partnership_authorized_by_id")
+    if authorizer_id not in (None, ""):
+        try:
+            authorizer = Person.objects.get(
+                id=int(authorizer_id), person_type__type=ADMIN_TYPE
+            )
+        except (Person.DoesNotExist, TypeError, ValueError):
+            raise OrderUpdateError(
+                "O autorizador da parceria deve ser um administrador.",
+                code="parceria_autorizador_invalido",
+            ) from None
+    if authorizer is None:
+        # Quem marca a parceria responde por ela quando ninguém é indicado.
+        authorizer = getattr(user, "person", None)
+
+    order.is_partnership = True
+    order.partnership_type = partnership_type
+    order.partnership_authorized_by = authorizer
+
+
+def apply_event(order, os_data):
+    """event_id: ausente mantém, null desvincula, id vincula (inexistente é erro)."""
+    if "event_id" not in os_data:
+        return
+    event_id = os_data["event_id"]
+    if event_id in (None, ""):
+        order.event = None
+        return
+    try:
+        order.event = Event.objects.get(id=int(event_id))
+    except (Event.DoesNotExist, TypeError, ValueError):
+        raise OrderUpdateError(
+            f"Evento {event_id} não encontrado.", code="evento_invalido"
+        ) from None
+
+
+def check_total_allowed(order):
+    """Valor zero só em parceria; negativo nunca."""
+    if order.total_value is None:
+        return
+    total = Decimal(str(order.total_value))
+    if total < 0:
+        raise OrderUpdateError(
+            "O valor total não pode ser negativo.", code="valor_total_invalido"
+        )
+    if total == 0 and not order.is_partnership:
+        raise OrderUpdateError(
+            "Valor total zero só é permitido em OS de parceria.",
+            code="valor_zero_sem_parceria",
+        )
+
+
+def _ledger_has_entries(order):
+    return any(isinstance(entry, dict) for entry in (order.payment_details or []))
+
+
+def sync_paid_from_ledger(order, legacy_sinal_total=None, fallback_method=None):
+    """Valor pago e formas vêm do livro; sinal.total só vale para OS sem livro.
+
+    O formulário manda sinal.total = soma do que está na tela, que não conta
+    restante/parcial já lançados; usá-lo rebaixaria o valor pago.
+    """
+    if _ledger_has_entries(order):
+        order.advance_payment = recompute_advance_payment(order.payment_details)
+        order.payment_method = (
+            payment_methods_string(order.payment_details) or order.payment_method
+        )
+        return
+    if legacy_sinal_total is not None:
+        order.advance_payment = Decimal(str(legacy_sinal_total))
+    if fallback_method:
+        order.payment_method = fallback_method
+
+
+def apply_payment_strict(order, pagamento):
+    """pagamento já validado pelo serializer. Erros de regra viram OrderUpdateError."""
+    if pagamento.get("total") is not None:
+        order.total_value = pagamento["total"]
+
+    legacy_sinal_total = None
+    sinal = pagamento.get("sinal")
+    if isinstance(sinal, dict):
+        if sinal.get("pagamentos"):
+            try:
+                order.payment_details = reconcile_sinal_entries(
+                    order.payment_details, sinal["pagamentos"]
+                )
+            except PaymentLedgerError as error:
+                raise OrderUpdateError(str(error), code="pagamento_recusado") from error
+        legacy_sinal_total = sinal.get("total")
+    elif isinstance(sinal, (int, float, Decimal)):
+        legacy_sinal_total = sinal
+
+    sync_paid_from_ledger(
+        order, legacy_sinal_total, fallback_method=pagamento.get("forma_pagamento")
+    )
+
+
+def _clean_draft_parcelas(raw):
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if 1 <= value <= MAX_PARCELAS else None
+
+
+def _clean_draft_sinal_items(items):
+    """Rascunho aceita lixo: data ou parcelas ilegíveis viram "não informado"."""
+    cleaned = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        data = item.get("data")
+        cleaned.append(
+            {
+                "id": item.get("id"),
+                "amount": item.get("amount"),
+                "forma_pagamento": item.get("forma_pagamento"),
+                "data": data if is_readable_payment_date(data) else None,
+                "parcelas": _clean_draft_parcelas(item.get("parcelas")),
+            }
+        )
+    return cleaned
+
+
+def apply_payment_draft(order, pagamento):
+    """Mesmas regras do estrito sobre dados crus; devolve avisos em vez de falhar."""
+    warnings = []
+    refused = OrderUpdateError(
+        "Parte do pagamento não foi salva: confira valores e formas antes de finalizar.",
+        code="pagamento_recusado",
+    ).as_warning()
+
+    def refuse():
+        if refused not in warnings:
+            warnings.append(refused)
+
+    if not isinstance(pagamento, dict):
+        return warnings
+
+    raw_total = pagamento.get("total")
+    if raw_total not in (None, ""):
+        total = to_amount(raw_total)
+        if total is None or total < 0:
+            refuse()
+        else:
+            order.total_value = total
+
+    legacy_sinal_total = None
+    sinal = pagamento.get("sinal")
+    if isinstance(sinal, dict):
+        items = sinal.get("pagamentos")
+        if isinstance(items, list) and items:
+            try:
+                order.payment_details = reconcile_sinal_entries(
+                    order.payment_details, _clean_draft_sinal_items(items)
+                )
+            except PaymentLedgerError:
+                refuse()
+        raw_sinal_total = sinal.get("total")
+        if raw_sinal_total not in (None, ""):
+            legacy_sinal_total = to_amount(raw_sinal_total)
+            if legacy_sinal_total is None:
+                refuse()
+
+    sync_paid_from_ledger(order, legacy_sinal_total)
+    return warnings

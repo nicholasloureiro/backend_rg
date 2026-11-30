@@ -6,17 +6,16 @@ Item #1: Double payment on value change
     When the user changes total_value and resubmits without explicit pagamentos
     Then the existing sinal is preserved (not overwritten with a zero-amount duplicate)
 
-Item #6: Edit OS date cascades to ALL payment entries
+Item #6: Edit OS date moves only the sinal paid on the order day
     Given an OS with sinal and restante in payment_details
     When user edits data_pedido
-    Then ALL payment entries' `data` field move to the new date
+    Then only `sinal` entries dated on the old order date move to the new date
 """
-from datetime import date, timedelta
+from datetime import date
 from decimal import Decimal
 
 import pytest
 
-from accounts.models import Person, PersonType
 from service_control.models import ServiceOrder, ServiceOrderPhase
 
 
@@ -145,31 +144,121 @@ class TestDoublePaymentOnValueChange:
 
 
 @pytest.mark.django_db
-class TestOrderDateCascadesToPayments:
-    """Item #6 — editing data_pedido moves ALL payment entries' dates."""
+class TestOrderDateMovesOnlySameDaySinal:
+    """Item #6 — editing data_pedido moves the sinal paid on the order day.
 
-    def test_changing_data_pedido_moves_all_payment_entries(
+    Regra antiga (todos os lançamentos acompanhavam a data) tirava o restante
+    pago na retirada do caixa do dia em que entrou. Decisão com a cliente: só o
+    sinal lançado no dia do pedido acompanha a nova data.
+    """
+
+    def test_changing_data_pedido_moves_only_same_day_sinal(
         self, admin_client, os_with_sinal_and_restante
     ):
         """
-        Given an OS with sinal (2026-03-10) and restante (2026-03-15)
+        Given an OS of 2026-03-10 with sinal (2026-03-10) and restante (2026-03-15)
         When data_pedido is changed to 2026-03-20
-        Then BOTH entries' `data` starts with 2026-03-20
+        Then the sinal moves to 2026-03-20 keeping its time
+        And the restante stays on 2026-03-15
         """
         payload = {
             "ordem_servico": {
                 "data_pedido": "2026-03-20",
             }
         }
-        admin_client.put(
+        response = admin_client.put(
             f"/api/v1/service-orders/{os_with_sinal_and_restante.id}/update/",
             payload,
             format="json",
         )
+        assert response.status_code == 200, response.content
         os_with_sinal_and_restante.refresh_from_db()
+        assert os_with_sinal_and_restante.order_date == date(2026, 3, 20)
         entries = os_with_sinal_and_restante.payment_details or []
-        assert len(entries) == 2
-        for entry in entries:
-            assert entry["data"].startswith("2026-03-20"), (
-                f"Entry {entry} didn't move to 2026-03-20"
-            )
+        assert [e["tipo"] for e in entries] == ["sinal", "restante"]
+        assert entries[0]["data"] == "2026-03-20T09:00:00"
+        assert entries[1]["data"] == "2026-03-15T16:00:00"
+
+    def test_sinal_paid_on_another_day_does_not_move(
+        self, admin_client, os_with_sinal_and_restante
+    ):
+        """
+        Given a second sinal paid two days after the order
+        When data_pedido changes
+        Then that sinal keeps its own date
+        """
+        order = os_with_sinal_and_restante
+        order.payment_details = order.payment_details + [
+            {
+                "id": "late-sinal",
+                "amount": 50.0,
+                "forma_pagamento": "pix",
+                "tipo": "sinal",
+                "data": "2026-03-12T10:00:00",
+            }
+        ]
+        order.save()
+        admin_client.put(
+            f"/api/v1/service-orders/{order.id}/update/",
+            {"ordem_servico": {"data_pedido": "2026-03-20"}},
+            format="json",
+        )
+        order.refresh_from_db()
+        by_id = {e.get("id"): e["data"] for e in order.payment_details}
+        assert by_id["late-sinal"] == "2026-03-12T10:00:00"
+
+    def test_utc_timestamp_is_compared_on_the_sao_paulo_day(
+        self, admin_client, os_with_sinal_and_restante
+    ):
+        """
+        Given a sinal stored as 2026-03-11T01:00Z (22:00 of the 10th in São Paulo)
+        When data_pedido changes from 2026-03-10 to 2026-03-20
+        Then it moves, and still reads as 22:00 on the new day
+        """
+        order = os_with_sinal_and_restante
+        order.payment_details[0]["data"] = "2026-03-11T01:00:00+00:00"
+        order.save()
+        admin_client.put(
+            f"/api/v1/service-orders/{order.id}/update/",
+            {"ordem_servico": {"data_pedido": "2026-03-20"}},
+            format="json",
+        )
+        order.refresh_from_db()
+        assert order.payment_details[0]["data"] == "2026-03-20T22:00:00-03:00"
+
+    def test_same_date_changes_nothing(self, admin_client, os_with_sinal_and_restante):
+        order = os_with_sinal_and_restante
+        before = [dict(e) for e in order.payment_details]
+        admin_client.put(
+            f"/api/v1/service-orders/{order.id}/update/",
+            {"ordem_servico": {"data_pedido": "2026-03-10"}},
+            format="json",
+        )
+        order.refresh_from_db()
+        assert order.payment_details == before
+
+    def test_draft_applies_the_same_rule(self, admin_client, os_with_sinal_and_restante):
+        order = os_with_sinal_and_restante
+        response = admin_client.put(
+            f"/api/v1/service-orders/{order.id}/update/?draft=true",
+            {"ordem_servico": {"data_pedido": "2026-03-20"}},
+            format="json",
+        )
+        assert response.status_code == 200, response.content
+        order.refresh_from_db()
+        assert order.order_date == date(2026, 3, 20)
+        assert order.payment_details[0]["data"] == "2026-03-20T09:00:00"
+        assert order.payment_details[1]["data"] == "2026-03-15T16:00:00"
+
+    def test_draft_with_unreadable_date_is_ignored(
+        self, admin_client, os_with_sinal_and_restante
+    ):
+        order = os_with_sinal_and_restante
+        response = admin_client.put(
+            f"/api/v1/service-orders/{order.id}/update/?draft=true",
+            {"ordem_servico": {"data_pedido": "20/03/2026", "data_retirada": "amanhã"}},
+            format="json",
+        )
+        assert response.status_code == 200, response.content
+        order.refresh_from_db()
+        assert order.order_date == date(2026, 3, 10)

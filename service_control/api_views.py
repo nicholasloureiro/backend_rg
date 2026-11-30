@@ -6,8 +6,24 @@ import logging
 from datetime import date, timedelta
 from decimal import Decimal
 
+from django.utils.dateparse import parse_date
+
 from .order_items import replace_order_items, serialize_order_items
-from .payments import build_payment_entry, recompute_advance_payment
+from .order_update import (
+    OrderUpdateError,
+    apply_event,
+    apply_partnership,
+    apply_payment_draft,
+    apply_payment_strict,
+    check_total_allowed,
+)
+from .payments import (
+    build_payment_entry,
+    move_sinal_entries_to_date,
+    payment_details_payload,
+    recompute_advance_payment,
+    sinal_total,
+)
 from .phases import (
     CLOSED_PHASES,
     IN_PROGRESS_PHASES,
@@ -74,6 +90,18 @@ _recompute_advance_payment = recompute_advance_payment
 _orders_for_phase_tab = orders_for_phase_tab
 
 MAX_PHASE_PAGE_SIZE = 200
+
+
+def _draft_date(raw):
+    """Data do rascunho: date ou None quando vazia ou ilegível."""
+    if isinstance(raw, date):
+        return raw
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        return parse_date(raw.strip())
+    except ValueError:
+        return None
 
 
 def _recalculated_remaining_payment():
@@ -470,7 +498,8 @@ class ServiceOrderUpdateAPIView(APIView):
                 )
             data = serializer.validated_data
 
-            # Processar dados da ordem de serviço
+            # Processar dados da ordem de serviço. Tudo aqui só mexe no objeto em
+            # memória: um erro de regra devolve 4xx antes de qualquer gravação.
             if "ordem_servico" in data:
                 os_data = data["ordem_servico"]
 
@@ -479,15 +508,13 @@ class ServiceOrderUpdateAPIView(APIView):
                     old_order_date = service_order.order_date
                     if str(new_order_date) != str(old_order_date):
                         service_order.order_date = new_order_date
-                        # Sincronizar a data de TODOS os pagamentos com a nova order_date
-                        # (sinal, restante, parcial, indenização, estorno). Semântica:
-                        # "essa OS foi realmente feita nessa data, então seus pagamentos
-                        # pertencem a essa data para fins de relatório".
-                        if service_order.payment_details:
-                            for entry in service_order.payment_details:
-                                old_data = entry.get("data", "")
-                                time_part = old_data[10:] if len(old_data) > 10 else ""
-                                entry["data"] = str(new_order_date) + time_part
+                        # Só o sinal pago no dia do pedido acompanha a nova data;
+                        # restante, parcial, estorno e sinais de outros dias ficam
+                        # no dia em que o dinheiro entrou.
+                        if old_order_date:
+                            move_sinal_entries_to_date(
+                                service_order.payment_details, old_order_date, new_order_date
+                            )
                 if "data_retirada" in os_data:
                     service_order.retirada_date = os_data["data_retirada"]
                 if "data_devolucao" in os_data:
@@ -502,39 +529,37 @@ class ServiceOrderUpdateAPIView(APIView):
                 if "origem" in os_data and os_data["origem"]:
                     service_order.came_from = os_data["origem"].upper()
 
+                # null mantém (o formulário manda null quando não carregou o campo);
+                # texto vazio apaga.
+                if os_data.get("observacoes") is not None:
+                    service_order.observations = os_data["observacoes"]
+
                 # Atualizar informações básicas
                 if "modalidade" in os_data:
                     modalidade = os_data["modalidade"]
-                    if modalidade == "Compra":
+                    if modalidade in ("Compra", "Venda"):
                         service_order.purchase = True
-                        service_order.devolucao_date = None  # Sales don't need return date
-                        service_order.event = None  # Sales don't need event
-                    elif modalidade == "Aluguel":
+                        # Venda não tem devolução, mas segue no evento: a loja
+                        # acompanha por evento quem comprou para ele.
+                        service_order.devolucao_date = None
+                    else:
+                        # "Aluguel + Venda" continua sendo aluguel.
                         service_order.purchase = False
-                    elif modalidade == "Aluguel + Venda":
-                        service_order.purchase = False  # Mantém como aluguel
-                    elif modalidade == "Venda":
-                        service_order.purchase = True
-                        service_order.devolucao_date = None  # Sales don't need return date
-                        service_order.event = None  # Sales don't need event
 
                     # Salvar modalidade no campo específico
                     service_order.service_type = modalidade
 
-                # Parceria / voucher / link
-                if "is_partnership" in os_data:
-                    service_order.is_partnership = os_data["is_partnership"]
-                if "partnership_type" in os_data:
-                    service_order.partnership_type = os_data["partnership_type"]
-                if service_order.is_partnership and os_data.get("partnership_authorized_by_id"):
-                    try:
-                        authorizer = Person.objects.get(
-                            id=os_data["partnership_authorized_by_id"],
-                            person_type__type="ADMINISTRADOR",
-                        )
-                        service_order.partnership_authorized_by = authorizer
-                    except Person.DoesNotExist:
-                        pass
+                was_partnership = service_order.is_partnership
+                try:
+                    apply_event(service_order, os_data)
+                    apply_partnership(service_order, os_data, request.user)
+                    if "pagamento" in os_data:
+                        apply_payment_strict(service_order, os_data["pagamento"])
+                    total_sent = os_data.get("pagamento", {}).get("total") is not None
+                    if total_sent or (was_partnership and not service_order.is_partnership):
+                        check_total_allowed(service_order)
+                except OrderUpdateError as error:
+                    return Response({"error": error.message}, status=error.status_code)
 
                 # Atualizar atendente/recepcionista responsável
                 if "employee_id" in os_data and os_data["employee_id"]:
@@ -548,49 +573,6 @@ class ServiceOrderUpdateAPIView(APIView):
                             },
                             status=status.HTTP_400_BAD_REQUEST,
                         )
-
-                if "pagamento" in os_data:
-                    pagamento = os_data["pagamento"]
-
-                    if "total" in pagamento:
-                        service_order.total_value = pagamento["total"]
-
-                    if "sinal" in pagamento:
-                        sinal_data = pagamento["sinal"]
-                        if isinstance(sinal_data, dict):
-                            if "total" in sinal_data:
-                                service_order.advance_payment = sinal_data["total"]
-                            if "pagamentos" in sinal_data and sinal_data["pagamentos"]:
-                                formas = []
-                                new_sinal_entries = []
-                                for pag in sinal_data["pagamentos"]:
-                                    forma = pag.get("forma_pagamento")
-                                    amount = pag.get("amount", 0)
-                                    # Require both a payment method AND a positive amount.
-                                    # Empty/zero entries (e.g. from a form redraw) must NOT
-                                    # overwrite a real existing sinal.
-                                    try:
-                                        amount_float = float(amount or 0)
-                                    except (TypeError, ValueError):
-                                        amount_float = 0.0
-                                    if forma and amount_float > 0:
-                                        if forma not in formas:
-                                            formas.append(forma)
-                                        new_sinal_entries.append(build_payment_entry(
-                                            amount_float, forma, "sinal", data=pag.get("data"),
-                                        ))
-                                if formas:
-                                    service_order.payment_method = ", ".join(formas)
-                                if new_sinal_entries:
-                                    # Preservar entradas que não são sinal (restante, parcial, estorno, indenizacao)
-                                    existing = service_order.payment_details or []
-                                    non_sinal = [e for e in existing if e.get("tipo") != "sinal"]
-                                    service_order.payment_details = non_sinal + new_sinal_entries
-                        elif isinstance(sinal_data, (int, float, Decimal)):
-                            service_order.advance_payment = Decimal(str(sinal_data))
-
-                    if "forma_pagamento" in pagamento and pagamento["forma_pagamento"]:
-                        service_order.payment_method = pagamento["forma_pagamento"]
 
             # Processar dados do cliente
             if "cliente" in data:
@@ -900,33 +882,35 @@ class ServiceOrderUpdateAPIView(APIView):
             os_data = raw.get("ordem_servico", {}) or {}
             cliente_data = raw.get("cliente", {}) or {}
 
-            # Datas (só salva se não vazio)
-            if os_data.get("data_pedido"):
-                try:
-                    service_order.order_date = os_data["data_pedido"]
-                except Exception:
-                    pass
-            if os_data.get("data_retirada"):
-                try:
-                    service_order.retirada_date = os_data["data_retirada"]
-                except Exception:
-                    pass
-            if os_data.get("data_devolucao"):
-                try:
-                    service_order.devolucao_date = os_data["data_devolucao"]
-                except Exception:
-                    pass
-            if os_data.get("data_prova"):
-                try:
-                    service_order.prova_date = os_data["data_prova"]
-                except Exception:
-                    pass
+            warnings = []
+
+            def warn(error):
+                if error.as_warning() not in warnings:
+                    warnings.append(error.as_warning())
+
+            # Datas (só salva se não vazio). Data ilegível é ignorada: o rascunho
+            # não pode falhar no save() por causa de um campo meio digitado.
+            new_order_date = _draft_date(os_data.get("data_pedido"))
+            if new_order_date and new_order_date != service_order.order_date:
+                if service_order.order_date:
+                    move_sinal_entries_to_date(
+                        service_order.payment_details, service_order.order_date, new_order_date
+                    )
+                service_order.order_date = new_order_date
+            for key, attr in (
+                ("data_retirada", "retirada_date"),
+                ("data_devolucao", "devolucao_date"),
+                ("data_prova", "prova_date"),
+            ):
+                parsed = _draft_date(os_data.get(key))
+                if parsed:
+                    setattr(service_order, attr, parsed)
 
             # Campos de texto
             if os_data.get("ocasiao"):
-                service_order.renter_role = os_data["ocasiao"].upper()
+                service_order.renter_role = str(os_data["ocasiao"]).upper()
             if os_data.get("origem"):
-                service_order.came_from = os_data["origem"].upper()
+                service_order.came_from = str(os_data["origem"]).upper()
             if os_data.get("modalidade"):
                 service_order.service_type = os_data["modalidade"]
                 if os_data["modalidade"] in ["Compra", "Venda"]:
@@ -939,53 +923,27 @@ class ServiceOrderUpdateAPIView(APIView):
             if os_data.get("employee_id"):
                 try:
                     service_order.employee = Person.objects.get(id=os_data["employee_id"])
-                except Person.DoesNotExist:
+                except (Person.DoesNotExist, TypeError, ValueError):
                     pass
+
+            # Evento e parceria: mesmas regras do estrito, mas viram aviso.
+            try:
+                apply_event(service_order, os_data)
+            except OrderUpdateError as error:
+                warn(error)
+            try:
+                apply_partnership(service_order, os_data, request.user)
+            except OrderUpdateError as error:
+                warn(error)
 
             # Pagamento
-            pagamento = os_data.get("pagamento", {}) or {}
-            if pagamento.get("total") is not None:
-                try:
-                    service_order.total_value = Decimal(str(pagamento["total"]))
-                except Exception:
-                    pass
-
-            if pagamento.get("sinal"):
-                sinal = pagamento["sinal"]
-                if isinstance(sinal, dict):
-                    if sinal.get("total") is not None:
-                        try:
-                            service_order.advance_payment = Decimal(str(sinal["total"]))
-                        except Exception:
-                            pass
-                    if sinal.get("pagamentos"):
-                        formas = []
-                        new_entries = []
-                        for pag in sinal["pagamentos"]:
-                            forma = pag.get("forma_pagamento")
-                            amount = pag.get("amount", 0)
-                            if forma and amount:
-                                if forma not in formas:
-                                    formas.append(forma)
-                                new_entries.append(build_payment_entry(
-                                    float(amount), forma, "sinal", data=pag.get("data"),
-                                ))
-                        if formas:
-                            service_order.payment_method = ", ".join(formas)
-                        if new_entries:
-                            existing = service_order.payment_details or []
-                            non_sinal = [e for e in existing if e.get("tipo") != "sinal"]
-                            service_order.payment_details = non_sinal + new_entries
+            for warning in apply_payment_draft(service_order, os_data.get("pagamento")):
+                if warning not in warnings:
+                    warnings.append(warning)
 
             # Observações
             if os_data.get("observacoes") is not None:
                 service_order.observations = os_data["observacoes"]
-
-            # Parceria
-            if "is_partnership" in os_data:
-                service_order.is_partnership = bool(os_data["is_partnership"])
-            if os_data.get("partnership_type"):
-                service_order.partnership_type = os_data["partnership_type"]
 
             # Itens e acessórios (se enviados, substituir os existentes)
             replace_order_items(
@@ -999,7 +957,6 @@ class ServiceOrderUpdateAPIView(APIView):
             # Cliente (sem merge). O rascunho nunca falha por causa do CPF: avisa
             # e deixa o cadastro como estava, para o atendente corrigir antes de
             # finalizar em vez de descobrir o erro no último passo.
-            warnings = []
             if service_order.renter:
                 renter = service_order.renter
                 if cliente_data.get("nome"):
@@ -1164,6 +1121,7 @@ class ServiceOrderDetailAPIView(APIView):
                     "attendant",
                     "renter__person_type",
                     "event",
+                    "partnership_authorized_by",
                 )
                 .prefetch_related("items__temporary_product", "items__product")
                 .get(id=order_id)
@@ -1267,6 +1225,15 @@ class ServiceOrderDetailAPIView(APIView):
 
             itens, acessorios = serialize_order_items(order)
 
+            # O livro é a fonte do valor pago; OS antigas sem livro só têm advance_payment.
+            ledger = [e for e in (order.payment_details or []) if isinstance(e, dict)]
+            if ledger:
+                sinal_pago = sinal_total(ledger)
+                pago_total = float(recompute_advance_payment(ledger))
+            else:
+                sinal_pago = pago_total = float(order.advance_payment or 0)
+            authorizer = order.partnership_authorized_by
+
             # Dados da ordem de serviço no formato esperado pelo frontend
             ordem_servico_data = {
                 "data_pedido": order.order_date,
@@ -1289,6 +1256,10 @@ class ServiceOrderDetailAPIView(APIView):
                 "employee_name": order.employee.name if order.employee else "",
                 "is_partnership": order.is_partnership,
                 "partnership_type": order.partnership_type or "",
+                "partnership_authorized_by": (
+                    {"id": authorizer.id, "name": authorizer.name} if authorizer else None
+                ),
+                "observacoes": order.observations or "",
                 "itens": itens,
                 "acessorios": acessorios,
                 "pagamento": {
@@ -1300,7 +1271,9 @@ class ServiceOrderDetailAPIView(APIView):
                         float(order.remaining_payment) if order.remaining_payment else 0
                     ),
                     "forma_pagamento": order.payment_method or "",
-                    "payment_details": order.payment_details or [],
+                    "sinal_total": sinal_pago,
+                    "pago_total": pago_total,
+                    "payment_details": payment_details_payload(ledger),
                 },
             }
 

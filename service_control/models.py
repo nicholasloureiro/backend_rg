@@ -128,7 +128,7 @@ class ServiceOrder(BaseModel):
     )
     is_partnership = models.BooleanField(
         default=False,
-        help_text="OS de parceria/voucher (permite valor zero)",
+        help_text="OS de parceria (permite valor zero)",
     )
     partnership_type = models.CharField(
         max_length=50,
@@ -136,7 +136,6 @@ class ServiceOrder(BaseModel):
         blank=True,
         choices=[
             ("PARCERIA", "Parceria"),
-            ("VOUCHER", "Voucher"),
             ("LINK", "Link"),
         ],
         help_text="Tipo de parceria",
