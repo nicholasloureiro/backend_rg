@@ -32,6 +32,7 @@ INTEGER_ERRORS = {
     "max_value": "O valor máximo é {max_value}.",
     "max_string_length": "Número grande demais.",
 }
+BOOLEAN_ERRORS = {"invalid": "Informe verdadeiro ou falso."}
 
 
 class ServiceOrderPhaseSerializer(serializers.ModelSerializer):
@@ -526,6 +527,7 @@ class FrontendPaymentItemSerializer(serializers.Serializer):
         allow_null=True,
         allow_blank=True,
         max_length=64,
+        error_messages=TEXT_ERRORS,
         help_text="Id do lançamento já gravado (mantém id e data na reconciliação)",
     )
     data = serializers.CharField(
@@ -533,6 +535,7 @@ class FrontendPaymentItemSerializer(serializers.Serializer):
         allow_null=True,
         allow_blank=True,
         max_length=64,
+        error_messages=TEXT_ERRORS,
         help_text="Data (AAAA-MM-DD) ou data e hora ISO de um lançamento novo",
     )
     parcelas = serializers.IntegerField(
@@ -639,6 +642,7 @@ class FrontendOrderServiceSerializer(serializers.Serializer):
     is_partnership = serializers.BooleanField(
         required=False,
         allow_null=True,
+        error_messages=BOOLEAN_ERRORS,
         help_text="OS de parceria (só administrador altera; permite valor zero)",
     )
     partnership_type = serializers.CharField(
@@ -646,11 +650,13 @@ class FrontendOrderServiceSerializer(serializers.Serializer):
         allow_null=True,
         allow_blank=True,
         max_length=50,
+        error_messages=TEXT_ERRORS,
         help_text="Tipo de parceria: PARCERIA ou LINK",
     )
     partnership_authorized_by_id = serializers.IntegerField(
         required=False,
         allow_null=True,
+        error_messages=INTEGER_ERRORS,
         help_text="Administrador que autorizou (padrão: quem marca a parceria)",
     )
     observacoes = serializers.CharField(
@@ -658,11 +664,13 @@ class FrontendOrderServiceSerializer(serializers.Serializer):
         allow_null=True,
         allow_blank=True,
         trim_whitespace=False,
+        error_messages=TEXT_ERRORS,
         help_text="Observações da OS (null mantém, vazio apaga)",
     )
     event_id = serializers.IntegerField(
         required=False,
         allow_null=True,
+        error_messages=INTEGER_ERRORS,
         help_text="Evento vinculado (null desvincula; ausente mantém)",
     )
 

@@ -165,6 +165,9 @@ def serialize_order_items(order):
 def _too_long(entry, limits):
     for field, limit in limits.items():
         value = entry.get(field)
+        # Número também vai para coluna de texto: conta pelos dígitos gravados.
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            value = str(value)
         if isinstance(value, str) and len(value.strip()) > limit:
             return True
     return False

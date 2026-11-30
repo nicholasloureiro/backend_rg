@@ -18,6 +18,7 @@ from service_control.payments import (
     normalize_payment_method,
     payment_methods_string,
     recompute_advance_payment,
+    reconcile_form_sinal,
     reconcile_sinal_entries,
     sinal_total,
 )
@@ -227,6 +228,89 @@ class TestReconcileSinalEntries:
     def test_none_existing(self):
         result = reconcile_sinal_entries(None, [{"amount": 60, "forma_pagamento": "pix"}])
         assert len(result) == 1
+
+
+
+class TestReconcileFormSinal:
+    """O formulário atual manda o valor pago inteiro como uma linha de sinal."""
+
+    LEDGER = [_sinal("a", 100.0), {**RESTANTE, "amount": 200.0, "tipo": "parcial"}]
+
+    def test_summary_echo_keeps_the_ledger(self):
+        result = reconcile_form_sinal(
+            self.LEDGER,
+            [{"amount": 300.0, "forma_pagamento": "pix, credito"}],
+            advance_payment="300.00",
+            payment_method="pix, credito",
+        )
+        assert result == self.LEDGER
+        assert result is not self.LEDGER
+
+    def test_echo_matches_the_stored_advance_even_when_the_ledger_disagrees(self):
+        result = reconcile_form_sinal(
+            self.LEDGER,
+            [{"amount": 250.0, "forma_pagamento": "PIX, Cartão de Crédito"}],
+            advance_payment="250.00",
+            payment_method="PIX, Cartão de Crédito",
+        )
+        assert result == self.LEDGER
+
+    def test_edited_summary_is_refused(self):
+        with pytest.raises(PaymentLedgerError) as error:
+            reconcile_form_sinal(
+                self.LEDGER,
+                [{"amount": 350.0, "forma_pagamento": "pix, credito"}],
+                advance_payment="300.00",
+                payment_method="pix, credito",
+            )
+        assert "pagamento" in str(error.value).lower()
+
+    def test_id_less_change_next_to_non_sinal_money_is_refused(self):
+        with pytest.raises(PaymentLedgerError):
+            reconcile_form_sinal(
+                self.LEDGER,
+                [{"amount": 120.0, "forma_pagamento": "pix"}],
+                advance_payment="300.00",
+                payment_method="pix, credito",
+            )
+
+    def test_id_less_resend_of_the_real_sinal_is_accepted(self):
+        result = reconcile_form_sinal(
+            self.LEDGER,
+            [{"amount": 100.0, "forma_pagamento": "PIX"}],
+            advance_payment="300.00",
+            payment_method="pix, credito",
+        )
+        assert result == self.LEDGER
+
+    def test_rows_with_ids_follow_the_plain_reconciliation(self):
+        result = reconcile_form_sinal(
+            self.LEDGER,
+            [{"id": "a", "amount": 100.0, "forma_pagamento": "pix"},
+             {"amount": 40.0, "forma_pagamento": "dinheiro"}],
+            advance_payment="300.00",
+            payment_method="pix, credito",
+        )
+        assert [e["amount"] for e in result] == [100.0, 200.0, 40.0]
+
+    def test_sinal_only_ledger_change_is_accepted(self):
+        result = reconcile_form_sinal(
+            [_sinal("a", 100.0)],
+            [{"amount": 120.0, "forma_pagamento": "debito"}],
+            advance_payment="100.00",
+            payment_method="pix",
+        )
+        assert [(e["forma_pagamento"], e["amount"]) for e in result] == [("debito", 120.0)]
+
+    def test_new_voucher_row_keeps_the_voucher_message(self):
+        with pytest.raises(PaymentLedgerError) as error:
+            reconcile_form_sinal(
+                self.LEDGER,
+                [{"amount": 10.0, "forma_pagamento": "voucher"}],
+                advance_payment="300.00",
+                payment_method="pix, credito",
+            )
+        assert "voucher" in str(error.value).lower()
 
 
 class TestTotals:

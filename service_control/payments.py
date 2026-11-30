@@ -287,6 +287,7 @@ def _valid_incoming(incoming):
                 "id": str(item["id"]) if item.get("id") else None,
                 "amount": amount,
                 "method": method,
+                "raw_method": item.get("forma_pagamento"),
                 "data": item.get("data") or None,
                 "parcelas": item.get("parcelas") or None,
             }
@@ -404,4 +405,100 @@ def reconcile_sinal_entries(existing, incoming):
                 parcelas=item["parcelas"],
             )
         )
+    return result
+
+
+LEGACY_FORM_SINAL_ERROR = (
+    "Esta OS já tem pagamentos lançados além do sinal (parcial, restante, estorno ou "
+    "voucher) ou com mais de uma forma, e o formulário mostra tudo isso numa linha "
+    "só. Para mudar o que foi pago, edite ou registre o lançamento no histórico de "
+    "pagamentos da OS."
+)
+
+
+def _method_set(raw):
+    """Formas citadas num texto como "pix, credito", em chaves canônicas."""
+    if raw is None:
+        return frozenset()
+    parts = (normalize_payment_method(part) for part in str(raw).split(","))
+    return frozenset(part for part in parts if part)
+
+
+def _ledger_entries(payment_details):
+    return [entry for entry in (payment_details or []) if isinstance(entry, dict)]
+
+
+def _cash_sinal_amounts(payment_details):
+    """Multiconjunto (forma, valor) dos sinais em dinheiro: o que o formulário mexe."""
+    amounts = {}
+    for entry in _ledger_entries(payment_details):
+        if entry.get("tipo") != "sinal" or _is_voucher(entry):
+            continue
+        key = (
+            normalize_payment_method(entry.get("forma_pagamento")),
+            _to_decimal(entry.get("amount")),
+        )
+        amounts[key] = amounts.get(key, 0) + 1
+    return amounts
+
+
+def _is_paid_summary_echo(ledger, wanted, advance_payment, payment_method):
+    """A linha única é o resumo que o detalhe devolveu, sem alteração?
+
+    O detalhe devolve sinal = advance_payment e forma = payment_method; o
+    formulário atual reenvia os dois como uma linha de sinal sem id.
+    """
+    if len(wanted) != 1 or wanted[0]["id"]:
+        return False
+    item = wanted[0]
+    paid = set()
+    if _ledger_entries(ledger):
+        paid.add(_to_decimal(recompute_advance_payment(ledger)))
+    if advance_payment is not None:
+        paid.add(_to_decimal(advance_payment))
+    if item["amount"] not in paid:
+        return False
+    methods = _method_set(item["raw_method"])
+    ledger_methods = frozenset(
+        method
+        for method in (
+            normalize_payment_method(entry.get("forma_pagamento"))
+            for entry in _ledger_entries(ledger)
+        )
+        if method
+    )
+    return bool(methods) and methods in (ledger_methods, _method_set(payment_method))
+
+
+def reconcile_form_sinal(existing, incoming, advance_payment=None, payment_method=None):
+    """reconcile_sinal_entries para o sinal enviado pelo formulário de edição.
+
+    O formulário atual (osMappers.js) não lê os lançamentos: mostra o valor pago
+    inteiro (advance_payment) e a lista de formas (payment_method) como uma única
+    linha de sinal e a reenvia a cada gravação. Conciliar essa linha como sinal
+    contaria de novo o parcial/restante/voucher que ela já inclui, e o valor pago
+    cresceria a cada carregar e gravar. Por isso, quando nenhuma linha tem id:
+
+    - a linha resumo sem alteração não muda o livro;
+    - se o livro tem dinheiro fora do sinal, ou uma linha cita mais de uma forma,
+      qualquer mudança no dinheiro do sinal é recusada: não há como saber quanto
+      da linha é sinal. Reenviar o sinal real (mesma forma e valor) segue aceito.
+
+    Linhas com id vêm de quem lê payment_details e seguem a conciliação normal.
+    """
+    ledger = [copy.deepcopy(entry) for entry in (existing or [])]
+    wanted = _valid_incoming(incoming)
+    if not wanted or any(item["id"] for item in wanted):
+        return reconcile_sinal_entries(ledger, incoming)
+
+    if _is_paid_summary_echo(ledger, wanted, advance_payment, payment_method):
+        return ledger
+
+    result = reconcile_sinal_entries(ledger, incoming)
+    ambiguous = any(len(_method_set(item["raw_method"])) > 1 for item in wanted) or any(
+        entry.get("tipo") != "sinal" or _is_voucher(entry)
+        for entry in _ledger_entries(ledger)
+    )
+    if ambiguous and _cash_sinal_amounts(result) != _cash_sinal_amounts(ledger):
+        raise PaymentLedgerError(LEGACY_FORM_SINAL_ERROR)
     return result

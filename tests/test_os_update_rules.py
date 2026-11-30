@@ -125,6 +125,28 @@ class TestObservacoesAndEvent:
         order.refresh_from_db()
         assert order.event_id is None
 
+    @pytest.mark.parametrize(
+        "field, value",
+        [
+            ("event_id", ""),
+            ("partnership_authorized_by_id", "x"),
+            ("is_partnership", "talvez"),
+        ],
+    )
+    def test_bad_types_get_portuguese_messages(self, admin_client, order, field, value):
+        response = _put(admin_client, order, {field: value})
+        assert response.status_code == 400
+        text = str(response.data)
+        for english in ("A valid integer", "Must be a valid boolean", "valid boolean"):
+            assert english not in text, text
+
+    def test_bad_payment_row_types_get_portuguese_messages(self, admin_client, order):
+        response = _put(
+            admin_client, order, _sinal([{"amount": 10, "forma_pagamento": "pix", "id": "x" * 65}])
+        )
+        assert response.status_code == 400
+        assert "Ensure this field" not in str(response.data)
+
     def test_unknown_event_is_400(self, admin_client, order):
         response = _put(admin_client, order, {"event_id": 999999})
         assert response.status_code == 400
@@ -326,6 +348,18 @@ class TestPartnership:
         assert order.is_partnership is True
         assert order.partnership_type == "LINK"
         assert order.partnership_authorized_by_id == admin_user.id
+
+    @pytest.mark.parametrize("raw", ["false", "0", ""])
+    def test_draft_by_admin_reads_text_false_as_false(self, admin_client, order, raw):
+        response = _put(admin_client, order, {"is_partnership": raw}, draft=True)
+        assert response.status_code == 200, response.content
+        order.refresh_from_db()
+        assert order.is_partnership is False
+
+    def test_draft_by_admin_reads_text_true_as_true(self, admin_client, order):
+        _put(admin_client, order, {"is_partnership": "true"}, draft=True)
+        order.refresh_from_db()
+        assert order.is_partnership is True
 
     def test_draft_with_legacy_type_warns(self, admin_client, order):
         response = _put(

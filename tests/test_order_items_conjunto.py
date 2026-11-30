@@ -223,6 +223,14 @@ class TestLimits:
         assert [w["code"] for w in response.data["warnings"]] == ["item_ignorado"]
         assert _old_colors(order) == ["ANTIGO"]
 
+    def test_draft_counts_a_non_text_value_by_its_digits(self, admin_client, order):
+        response = _put(
+            admin_client, order, {"itens": [{"tipo": "paleto", "numero": int("4" * 60)}]}, draft=True
+        )
+        assert response.status_code == 200, response.content
+        assert [w["code"] for w in response.data["warnings"]] == ["item_ignorado"]
+        assert _old_colors(order) == ["ANTIGO"]
+
 
 @pytest.mark.django_db
 class TestMeia:

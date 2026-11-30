@@ -15,7 +15,7 @@ from .payments import (
     is_readable_payment_date,
     payment_methods_string,
     recompute_advance_payment,
-    reconcile_sinal_entries,
+    reconcile_form_sinal,
     to_amount,
 )
 
@@ -44,6 +44,15 @@ def requester_is_admin(user):
     return bool(person_type and person_type.type == ADMIN_TYPE)
 
 
+def _as_bool(raw):
+    """None continua None; o rascunho chega cru, então "false"/"0" valem falso."""
+    if raw is None or isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        return raw.strip().lower() in ("true", "1", "sim", "on")
+    return bool(raw)
+
+
 def apply_partnership(order, os_data, user):
     """Aplica is_partnership / partnership_type / partnership_authorized_by_id.
 
@@ -56,7 +65,7 @@ def apply_partnership(order, os_data, user):
     if not any(key in os_data for key in keys):
         return
 
-    wants = os_data.get("is_partnership")
+    wants = _as_bool(os_data.get("is_partnership"))
     if not requester_is_admin(user):
         if wants and not order.is_partnership:
             raise OrderUpdateError(
@@ -66,7 +75,7 @@ def apply_partnership(order, os_data, user):
             )
         return
 
-    target = order.is_partnership if wants is None else bool(wants)
+    target = order.is_partnership if wants is None else wants
     if not target:
         order.is_partnership = False
         order.partnership_type = None
@@ -169,8 +178,11 @@ def apply_payment_strict(order, pagamento):
     if isinstance(sinal, dict):
         if sinal.get("pagamentos"):
             try:
-                order.payment_details = reconcile_sinal_entries(
-                    order.payment_details, sinal["pagamentos"]
+                order.payment_details = reconcile_form_sinal(
+                    order.payment_details,
+                    sinal["pagamentos"],
+                    advance_payment=order.advance_payment,
+                    payment_method=order.payment_method,
                 )
             except PaymentLedgerError as error:
                 raise OrderUpdateError(str(error), code="pagamento_recusado") from error
@@ -218,9 +230,11 @@ def apply_payment_draft(order, pagamento):
         code="pagamento_recusado",
     ).as_warning()
 
-    def refuse():
-        if refused not in warnings:
-            warnings.append(refused)
+    def refuse(message=None):
+        # Um aviso por código: o primeiro motivo basta para o atendente conferir.
+        if any(w["code"] == refused["code"] for w in warnings):
+            return
+        warnings.append({**refused, "message": message} if message else refused)
 
     if not isinstance(pagamento, dict):
         return warnings
@@ -239,11 +253,14 @@ def apply_payment_draft(order, pagamento):
         items = sinal.get("pagamentos")
         if isinstance(items, list) and items:
             try:
-                order.payment_details = reconcile_sinal_entries(
-                    order.payment_details, _clean_draft_sinal_items(items)
+                order.payment_details = reconcile_form_sinal(
+                    order.payment_details,
+                    _clean_draft_sinal_items(items),
+                    advance_payment=order.advance_payment,
+                    payment_method=order.payment_method,
                 )
-            except PaymentLedgerError:
-                refuse()
+            except PaymentLedgerError as error:
+                refuse(str(error))
         raw_sinal_total = sinal.get("total")
         if raw_sinal_total not in (None, ""):
             legacy_sinal_total = to_amount(raw_sinal_total)
