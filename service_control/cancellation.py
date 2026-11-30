@@ -31,7 +31,7 @@ from .payments import (
     recompute_advance_payment,
 )
 from .phases import CANCELLABLE_IF_PAID_PHASES, CANCELLABLE_PHASES, CANCELLED
-from .vouchers import default_expiry
+from .vouchers import default_expiry, void_cancellation_vouchers
 
 FINE_PERCENT = 50
 FINE_WINDOW_DAYS = 30
@@ -246,9 +246,14 @@ def cancel_order(order_id, data, user, today=None, issue_voucher=None):
 def undo_cancellation(order):
     """Tira a OS de CANCELADA: volta o total da venda e limpa o cancelamento.
 
-    O estorno lançado fica no livro: aquele dinheiro saiu do caixa de verdade.
-    Não grava; quem chama decide a nova fase e salva.
+    O estorno lançado fica no livro: aquele dinheiro saiu do caixa de verdade. O
+    voucher gerado no cancelamento é anulado; se já foi usado, CancellationError
+    (o cliente gastou um crédito que deixaria de existir). Não grava a OS; quem
+    chama decide a nova fase e salva, dentro da mesma transação.
     """
+    blocked = void_cancellation_vouchers(order)
+    if blocked:
+        raise CancellationError(blocked)
     if order.total_value_original is not None:
         order.total_value = order.total_value_original
     order.total_value_original = None

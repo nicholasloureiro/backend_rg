@@ -286,6 +286,12 @@ class PaymentFormItemSerializer(serializers.Serializer):
     amount = serializers.DecimalField(max_digits=10, decimal_places=2, help_text="Valor do pagamento")
     forma_pagamento = serializers.CharField(max_length=50, help_text="Forma de pagamento")
     parcelas = _parcelas_field()
+    voucher_id = serializers.IntegerField(
+        required=False,
+        allow_null=True,
+        error_messages=INTEGER_ERRORS,
+        help_text="Voucher usado (obrigatório quando a forma é voucher)",
+    )
 
 
 class ServiceOrderMarkRetrievedSerializer(PtBrErrorsMixin, serializers.Serializer):

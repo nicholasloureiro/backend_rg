@@ -324,3 +324,76 @@ class EventParticipant(BaseModel):
 
     def __str__(self):
         return f"{self.person.name} em {self.event.name}"
+
+
+class Voucher(BaseModel):
+    """Crédito do cliente na loja (contrato, cláusulas 3 e 7)."""
+
+    ORIGIN_CANCELAMENTO = "CANCELAMENTO"
+    ORIGIN_MANUAL = "MANUAL"
+    ORIGIN_CREDITO_LOJA = "CREDITO_LOJA"
+    ORIGIN_CHOICES = [
+        (ORIGIN_CANCELAMENTO, "Cancelamento"),
+        (ORIGIN_MANUAL, "Manual"),
+        (ORIGIN_CREDITO_LOJA, "Crédito por problema da loja"),
+    ]
+
+    STATUS_ATIVO = "ATIVO"
+    STATUS_UTILIZADO = "UTILIZADO"
+    STATUS_CANCELADO = "CANCELADO"
+    STATUS_CHOICES = [
+        (STATUS_ATIVO, "Ativo"),
+        (STATUS_UTILIZADO, "Utilizado"),
+        (STATUS_CANCELADO, "Cancelado"),
+    ]
+
+    code = models.CharField(max_length=20, unique=True)
+    client = models.ForeignKey(
+        Person, on_delete=models.SET_NULL, null=True, blank=True, related_name="vouchers"
+    )
+    # Guardado à parte: crédito para quem não tem cadastro, e o nome não some se
+    # o cadastro for apagado.
+    client_name = models.CharField(max_length=255, blank=True, default="")
+    origin_order = models.ForeignKey(
+        ServiceOrder,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="generated_vouchers",
+    )
+    origin = models.CharField(max_length=20, choices=ORIGIN_CHOICES)
+    amount = models.DecimalField(max_digits=10, decimal_places=2)
+    balance = models.DecimalField(max_digits=10, decimal_places=2)
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default=STATUS_ATIVO)
+    notes = models.TextField(blank=True, default="")
+    # Vencido é calculado (expires_at < hoje), não um status gravado.
+    expires_at = models.DateField(null=True, blank=True)
+
+    class Meta:
+        db_table = "vouchers"
+
+    def __str__(self):
+        return f"Voucher {self.code} - {self.client_name}"
+
+
+class VoucherUsage(BaseModel):
+    """Uso de um voucher num pagamento de OS (um por lançamento do livro)."""
+
+    # PROTECT: o histórico de uso não pode sumir com o voucher.
+    voucher = models.ForeignKey(Voucher, on_delete=models.PROTECT, related_name="usages")
+    service_order = models.ForeignKey(
+        ServiceOrder,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="voucher_usages",
+    )
+    amount = models.DecimalField(max_digits=10, decimal_places=2)
+    # id do lançamento em payment_details: apagar o lançamento devolve este uso.
+    payment_entry_id = models.CharField(max_length=36, db_index=True)
+
+    class Meta:
+        db_table = "voucher_usages"
+
+    def __str__(self):
+        return f"{self.voucher.code} - OS {self.service_order_id}: {self.amount}"

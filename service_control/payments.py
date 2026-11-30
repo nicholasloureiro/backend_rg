@@ -183,11 +183,14 @@ def normalize_payment_timestamp(value):
     return _local_iso(parsed)
 
 
-def build_payment_entry(amount, forma_pagamento, tipo, data=None, motivo=None, parcelas=None):
+def build_payment_entry(
+    amount, forma_pagamento, tipo, data=None, motivo=None, parcelas=None, voucher_id=None
+):
     """Lançamento novo: id estável, forma canônica e data no fuso de São Paulo.
 
     `data` aceita date, datetime ou texto ISO; vazia é agora (normalize_payment_timestamp).
     `parcelas` só é guardado para crédito: nas outras formas não há parcelamento.
+    `voucher_id` liga o lançamento ao voucher usado (só com forma voucher).
     """
     method = normalize_payment_method(forma_pagamento)
     entry = {
@@ -201,6 +204,8 @@ def build_payment_entry(amount, forma_pagamento, tipo, data=None, motivo=None, p
         entry["motivo"] = motivo
     if parcelas and method == "credito":
         entry["parcelas"] = int(parcelas)
+    if voucher_id and method == "voucher":
+        entry["voucher_id"] = int(voucher_id)
     return entry
 
 

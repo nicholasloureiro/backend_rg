@@ -11,11 +11,7 @@ from rest_framework.views import APIView
 
 from .cancellation import CancellationError, cancel_order, cancel_preview
 from .models import ServiceOrder
-
-
-def _issue_voucher(order, amount, user, today):
-    """Crédito do cliente gerado no cancelamento (ligado quando os vouchers existem)."""
-    return None
+from .vouchers import VoucherError, issue_cancellation_voucher
 
 
 @extend_schema(
@@ -43,9 +39,9 @@ class ServiceOrderCancelAPIView(APIView):
                 data,
                 request.user,
                 today=timezone.localdate(),
-                issue_voucher=_issue_voucher,
+                issue_voucher=issue_cancellation_voucher,
             )
-        except CancellationError as error:
+        except (CancellationError, VoucherError) as error:
             return Response({"error": error.message}, status=error.status_code)
         return Response(result)
 

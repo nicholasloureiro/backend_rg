@@ -40,6 +40,11 @@ from .api_views import (
     VirtualServiceOrderDeleteAPIView,
 )
 from .api_views_cancel import ServiceOrderCancelAPIView, ServiceOrderCancelPreviewAPIView
+from .api_views_vouchers import (
+    ClientVouchersAPIView,
+    VoucherDetailAPIView,
+    VoucherListCreateAPIView,
+)
 from .api_views_reasons import (
     ReasonDetailAPIView,
     ReasonListCreateAPIView,
@@ -236,6 +241,22 @@ urlpatterns = [
         "service-orders/pre-triage/",
         ServiceOrderPreTriageAPIView.as_view(),
         name="api_service_order_pre_triage",
+    ),
+    # Vouchers (crédito do cliente)
+    path(
+        "vouchers/",
+        VoucherListCreateAPIView.as_view(),
+        name="api_vouchers",
+    ),
+    path(
+        "vouchers/client/<int:person_id>/",
+        ClientVouchersAPIView.as_view(),
+        name="api_vouchers_client",
+    ),
+    path(
+        "vouchers/<int:voucher_id>/",
+        VoucherDetailAPIView.as_view(),
+        name="api_voucher_detail",
     ),
     # Finance tab
     path(

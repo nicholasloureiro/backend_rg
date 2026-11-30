@@ -36,6 +36,7 @@ from .payments import (
     payment_methods_string,
     recompute_advance_payment,
     sinal_total,
+    to_amount,
 )
 from .phases import (
     AUTO_REFUSAL_JUSTIFICATION,
@@ -52,6 +53,7 @@ from .phases import (
     late_return_q,
     orders_for_phase_tab,
 )
+from .vouchers import VoucherError, redeem, restore_entry, voucher_payload
 
 logger = logging.getLogger(__name__)
 
@@ -81,6 +83,8 @@ from .models import (
     ServiceOrder,
     ServiceOrderItem,
     ServiceOrderPhase,
+    Voucher,
+    VoucherUsage,
 )
 from .serializers import (
     EventAddParticipantsSerializer,
@@ -205,6 +209,75 @@ def _sync_awaiting_pickup_late_flag(phase, today):
     orders.filter(esta_atrasada=True).exclude(id__in=late_ids).update(
         esta_atrasada=False, remaining_payment=_recalculated_remaining_payment()
     )
+
+
+VOUCHER_ID_REQUIRED = "Informe o voucher usado no pagamento (voucher_id)."
+VOUCHER_ID_ONLY_FOR_VOUCHER = "voucher_id só pode ser enviado com a forma de pagamento voucher."
+
+
+def _payment_voucher_id(forma, raw_voucher_id):
+    """(voucher_id, erro) de um item de pagamento.
+
+    Pagamento em voucher sem voucher_id não desconta saldo de ninguém e viraria
+    dinheiro inventado no livro; voucher_id com outra forma é engano de tela.
+    """
+    is_voucher = normalize_payment_method(forma) == "voucher"
+    if raw_voucher_id in (None, ""):
+        return None, (VOUCHER_ID_REQUIRED if is_voucher else None)
+    if not is_voucher:
+        return None, VOUCHER_ID_ONLY_FOR_VOUCHER
+    if isinstance(raw_voucher_id, bool):
+        return None, "voucher_id inválido."
+    try:
+        return int(raw_voucher_id), None
+    except (TypeError, ValueError):
+        return None, "voucher_id inválido."
+
+
+def _redeem_voucher_entries(order, entries, user):
+    """Desconta dos vouchers os lançamentos novos que usam voucher (dentro da transação)."""
+    today = timezone.localdate()
+    for entry in entries:
+        if entry.get("voucher_id"):
+            redeem(entry["voucher_id"], order, entry["amount"], entry["id"], user, today)
+
+
+def _order_vouchers(order):
+    """Vouchers da OS: o gerado no cancelamento e os usados nos pagamentos."""
+    today = timezone.localdate()
+    result = []
+    for voucher in (
+        Voucher.objects.filter(origin_order=order)
+        .select_related("client")
+        .prefetch_related("usages")
+        .order_by("date_created", "id")
+    ):
+        payload = voucher_payload(voucher, today)
+        payload.update(relacao="GERADO", valor_nesta_os=payload["amount"])
+        result.append(payload)
+    used = {}
+    for usage in VoucherUsage.objects.filter(service_order=order).order_by("date_created", "id"):
+        used[usage.voucher_id] = used.get(usage.voucher_id, Decimal("0")) + usage.amount
+    for voucher in (
+        Voucher.objects.filter(id__in=used)
+        .select_related("client")
+        .prefetch_related("usages")
+        .order_by("date_created", "id")
+    ):
+        payload = voucher_payload(voucher, today)
+        payload.update(relacao="UTILIZADO", valor_nesta_os=float(used[voucher.id]))
+        result.append(payload)
+    return result
+
+
+def _has_voucher_usages(order):
+    return VoucherUsage.objects.filter(service_order=order).exists()
+
+
+VOUCHER_USAGE_DELETE_ERROR = (
+    "Esta OS tem pagamento com voucher. Remova esses pagamentos (o saldo volta ao "
+    "voucher) antes de excluir a OS."
+)
 
 
 def _cancellation_fields(order):
@@ -1362,6 +1435,7 @@ class ServiceOrderDetailAPIView(APIView):
 
             # Adicionar dados completos ao response
             order_data.update({"ordem_servico": ordem_servico_data})
+            order_data["vouchers"] = _order_vouchers(order)
 
             return Response(order_data)
 
@@ -1388,6 +1462,10 @@ class ServiceOrderDetailAPIView(APIView):
             return Response(
                 {"error": "Use o endpoint /api/v1/service-orders/virtual/<id>/ para excluir lançamentos."},
                 status=status.HTTP_400_BAD_REQUEST,
+            )
+        if _has_voucher_usages(service_order):
+            return Response(
+                {"error": VOUCHER_USAGE_DELETE_ERROR}, status=status.HTTP_400_BAD_REQUEST
             )
 
         service_order.delete()
@@ -1755,6 +1833,7 @@ class ServiceOrderMarkRetrievedAPIView(APIView):
             if not serializer.is_valid():
                 return _invalid_payload(serializer.errors)
             data = serializer.validated_data
+            voucher_entries_to_redeem = []
 
             if data.get("receive_remaining_payment"):
                 remaining_amount = data.get("remaining_amount") or service_order.remaining_payment or Decimal("0")
@@ -1773,6 +1852,15 @@ class ServiceOrderMarkRetrievedAPIView(APIView):
                         status=status.HTTP_400_BAD_REQUEST,
                     )
 
+                for item in payment_forms:
+                    _, voucher_error = _payment_voucher_id(
+                        item["forma_pagamento"], item.get("voucher_id")
+                    )
+                    if voucher_error:
+                        return Response(
+                            {"error": voucher_error}, status=status.HTTP_400_BAD_REQUEST
+                        )
+
                 service_order.advance_payment = (service_order.advance_payment or Decimal("0")) + total_paid
 
                 current_details = service_order.payment_details or []
@@ -1783,6 +1871,7 @@ class ServiceOrderMarkRetrievedAPIView(APIView):
                         "restante",
                         data=item.get("data"),
                         parcelas=item.get("parcelas"),
+                        voucher_id=item.get("voucher_id"),
                     )
                     for item in payment_forms
                 ]
@@ -1790,6 +1879,7 @@ class ServiceOrderMarkRetrievedAPIView(APIView):
                 service_order.payment_method = append_methods(
                     service_order.payment_method, new_entries
                 )
+                voucher_entries_to_redeem = new_entries
 
             service_order.data_retirado = timezone.now()
             # Retirou: o atraso de retirada acabou; a flag só vale em AGUARDANDO_RETIRADA.
@@ -1815,7 +1905,14 @@ class ServiceOrderMarkRetrievedAPIView(APIView):
             else:
                 service_order.service_order_phase = aguardando_devolucao_phase
 
-            service_order.save()
+            try:
+                with transaction.atomic():
+                    _redeem_voucher_entries(
+                        service_order, voucher_entries_to_redeem, request.user
+                    )
+                    service_order.save()
+            except VoucherError as error:
+                return Response({"error": error.message}, status=error.status_code)
 
             return Response(
                 {
@@ -3671,6 +3768,10 @@ class VirtualServiceOrderDeleteAPIView(APIView):
                 {"error": "Esta OS não é virtual. Use /api/v1/service-orders/<id>/ para excluir."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        if _has_voucher_usages(service_order):
+            return Response(
+                {"error": VOUCHER_USAGE_DELETE_ERROR}, status=status.HTTP_400_BAD_REQUEST
+            )
 
         service_order.delete()
 
@@ -4005,6 +4106,12 @@ class ServiceOrderAddPaymentAPIView(APIView):
                         {"error": PAYMENT_DATE_ERROR}, status=status.HTTP_400_BAD_REQUEST
                     )
 
+                voucher_id, voucher_error = _payment_voucher_id(forma, pag.get("voucher_id"))
+                if voucher_error:
+                    return Response(
+                        {"error": voucher_error}, status=status.HTTP_400_BAD_REQUEST
+                    )
+
                 total_added += pag_amount
                 new_entries.append(build_payment_entry(
                     float(pag_amount),
@@ -4012,19 +4119,28 @@ class ServiceOrderAddPaymentAPIView(APIView):
                     "parcial",
                     data=data_pagamento,
                     parcelas=parcelas,
+                    voucher_id=voucher_id,
                 ))
 
-            service_order.payment_details = (
-                service_order.payment_details or []
-            ) + new_entries
-            service_order.advance_payment = (
-                service_order.advance_payment or Decimal("0")
-            ) + total_added
-            service_order.payment_method = append_methods(
-                service_order.payment_method, new_entries
-            )
-
-            service_order.save()
+            try:
+                with transaction.atomic():
+                    # Trava a OS: dois lançamentos simultâneos não perdem um ao outro.
+                    service_order = ServiceOrder.objects.select_for_update().get(
+                        id=service_order.id
+                    )
+                    _redeem_voucher_entries(service_order, new_entries, request.user)
+                    service_order.payment_details = (
+                        service_order.payment_details or []
+                    ) + new_entries
+                    service_order.advance_payment = (
+                        service_order.advance_payment or Decimal("0")
+                    ) + total_added
+                    service_order.payment_method = append_methods(
+                        service_order.payment_method, new_entries
+                    )
+                    service_order.save()
+            except VoucherError as error:
+                return Response({"error": error.message}, status=error.status_code)
 
             return Response(
                 {
@@ -4091,6 +4207,40 @@ class ServiceOrderPaymentEntryAPIView(APIView):
             return None
         return new_value
 
+    @staticmethod
+    def _voucher_patch_error(entry, data):
+        """Mensagem quando o PATCH mexeria no saldo de um voucher; None se pode.
+
+        O lançamento de voucher espelha um uso gravado no voucher: mudar valor,
+        forma ou tipo aqui deixaria o saldo errado. Para corrigir, apaga-se o
+        lançamento (o saldo volta) e lança-se de novo.
+        """
+        if entry.get("voucher_id"):
+            changes_amount = "amount" in data and to_amount(data.get("amount")) != to_amount(
+                entry.get("amount")
+            )
+            changes_method = (
+                "forma_pagamento" in data
+                and normalize_payment_method(data.get("forma_pagamento")) != "voucher"
+            )
+            changes_type = "tipo" in data and data.get("tipo") != entry.get("tipo")
+            if changes_amount or changes_method or changes_type:
+                return (
+                    "Lançamento com voucher não pode ter valor, forma ou tipo alterado. "
+                    "Exclua o lançamento (o saldo volta ao voucher) e lance de novo."
+                )
+            return None
+        if (
+            "forma_pagamento" in data
+            and normalize_payment_method(data.get("forma_pagamento")) == "voucher"
+            and normalize_payment_method(entry.get("forma_pagamento")) != "voucher"
+        ):
+            return (
+                "Pagamento com voucher deve ser lançado escolhendo o voucher, não editando "
+                "outro lançamento."
+            )
+        return None
+
     def patch(self, request, order_id, entry_id):
         block = self._require_admin(request)
         if block:
@@ -4120,6 +4270,9 @@ class ServiceOrderPaymentEntryAPIView(APIView):
             parcelas = parse_parcelas(request.data.get("parcelas"))
         except PaymentLedgerError as error:
             return Response({"error": str(error)}, status=status.HTTP_400_BAD_REQUEST)
+        voucher_block = self._voucher_patch_error(entry, request.data)
+        if voucher_block:
+            return Response({"error": voucher_block}, status=status.HTTP_400_BAD_REQUEST)
         # Sem "data" (ou vazia) a data gravada fica: o PATCH não inventa "agora".
         new_data = request.data.get("data")
         if new_data not in (None, "") and not is_readable_payment_date(new_data):
@@ -4173,7 +4326,10 @@ class ServiceOrderPaymentEntryAPIView(APIView):
                 status=status.HTTP_404_NOT_FOUND,
             )
         removed = details.pop(idx)
-        self._persist(service_order, details)
+        with transaction.atomic():
+            if isinstance(removed, dict) and removed.get("voucher_id"):
+                restore_entry(removed, request.user)
+            self._persist(service_order, details)
         return Response({
             "success": True,
             "message": "Pagamento removido com sucesso",
