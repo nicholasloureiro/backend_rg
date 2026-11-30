@@ -293,3 +293,43 @@ class EventParticipant(BaseModel):
 
     def __str__(self):
         return f"{self.person.name} em {self.event.name}"
+
+
+class Complaint(BaseModel):
+    KIND_CHOICES = [
+        ("ERRO", "Erro"),
+        ("RECLAMACAO", "Reclamação"),
+    ]
+
+    date = models.DateField(default=timezone.localdate, db_index=True)
+    kind = models.CharField(max_length=20, choices=KIND_CHOICES)
+    employee = models.ForeignKey(
+        Person,
+        on_delete=models.SET_NULL,
+        related_name="complaints_as_employee",
+        null=True,
+        blank=True,
+    )
+    relato = models.TextField()
+    solucao = models.TextField(blank=True, default="")
+    service_order = models.ForeignKey(
+        ServiceOrder,
+        on_delete=models.SET_NULL,
+        related_name="complaints",
+        null=True,
+        blank=True,
+    )
+    client = models.ForeignKey(
+        Person,
+        on_delete=models.SET_NULL,
+        related_name="complaints_as_client",
+        null=True,
+        blank=True,
+    )
+
+    class Meta:
+        db_table = "complaints"
+        ordering = ["-date", "-id"]
+
+    def __str__(self):
+        return f"{self.get_kind_display()} em {self.date}"

@@ -39,6 +39,11 @@ from .api_views import (
     VirtualServiceOrderCreateAPIView,
     VirtualServiceOrderDeleteAPIView,
 )
+from .api_views_complaints import (
+    ComplaintDetailAPIView,
+    ComplaintListCreateAPIView,
+    ComplaintSummaryAPIView,
+)
 
 urlpatterns = [
     # Eventos
@@ -211,5 +216,21 @@ urlpatterns = [
         "service-orders/finance/",
         ServiceOrderFinanceSummaryAPIView.as_view(),
         name="api_service_order_finance_summary",
+    ),
+    # Erros e reclamações
+    path(
+        "complaints/",
+        ComplaintListCreateAPIView.as_view(),
+        name="api_complaint_list_create",
+    ),
+    path(
+        "complaints/summary/",
+        ComplaintSummaryAPIView.as_view(),
+        name="api_complaint_summary",
+    ),
+    path(
+        "complaints/<int:complaint_id>/",
+        ComplaintDetailAPIView.as_view(),
+        name="api_complaint_detail",
     ),
 ]
