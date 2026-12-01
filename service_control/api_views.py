@@ -5185,15 +5185,17 @@ class ServiceOrderPlanilhaAPIView(APIView):
     # Venda cancelada é fechamento "SIM" e entra no total vendido pelo valor retido.
     CONFIRMED_PHASES = set(SOLD_PHASES)
 
-    def _build_row(self, order, transaction, in_period):
+    def _build_row(self, order, transaction, in_period, placeholder_tipo="sinal"):
         """Linha da planilha para um lançamento (transaction de iter_transactions).
 
-        `transaction` None é a linha da OS sem pagamento (valor 0, no dia da OS).
+        `transaction` None é a linha do atendimento sem dinheiro no período (valor 0,
+        no dia da OS): `placeholder_tipo` "sinal" para a OS sem pagamento algum,
+        "atendimento" para a OS cujos pagamentos caem em outros dias.
         `in_period`: a OS foi aberta dentro do período filtrado.
         """
         if transaction is None:
             pag_date, pag_amount, pag_method, pag_tipo, parcelas = (
-                str(order.order_date), 0, "", "sinal", None,
+                str(order.order_date), 0, "", placeholder_tipo, None,
             )
         else:
             pag_date = transaction["date"]
@@ -5204,7 +5206,9 @@ class ServiceOrderPlanilhaAPIView(APIView):
         phase_name = order.service_order_phase.name if order.service_order_phase else ""
         # Só pagamento: não é a linha do atendimento (avulso, parcela posterior, ou
         # sinal de OS aberta fora do período), então não conta como OS do período.
-        is_payment_only = order.is_virtual or pag_tipo != "sinal" or not in_period
+        is_payment_only = (
+            order.is_virtual or not in_period or (transaction is not None and pag_tipo != "sinal")
+        )
         common = {
             "data": pag_date,
             "valor": pag_amount,
@@ -5244,7 +5248,7 @@ class ServiceOrderPlanilhaAPIView(APIView):
             "fechamento": fechamento,
             "canal": order.came_from or "",
             "nome_cliente": order.renter.name if order.renter else order.client_name or "",
-            "valor_total_venda": float(order.total_value or 0) if pag_tipo == "sinal" else "",
+            "valor_total_venda": float(order.total_value or 0) if pag_tipo in ("sinal", "atendimento") else "",
             "fase": phase_name,
             "tem_prova": order.prova_date is not None,
             "data_prova": order.prova_date.isoformat() if order.prova_date else None,
@@ -5347,13 +5351,23 @@ class ServiceOrderPlanilhaAPIView(APIView):
             for order in qs.iterator():
                 order_in_period = in_range(str(order.order_date))
                 order_rows = list(iter_transactions(order))
+                has_attendance_row = False
                 for transaction in order_rows:
                     if not in_range(transaction["date"]):
                         continue
-                    rows.append(self._build_row(order, transaction, order_in_period))
+                    row = self._build_row(order, transaction, order_in_period)
+                    has_attendance_row = has_attendance_row or not row["is_payment_only"]
+                    rows.append(row)
                     transactions.append(transaction)
                 if not order_rows and order_in_period:
                     rows.append(self._build_row(order, None, True))
+                elif order_in_period and not order.is_virtual and not has_attendance_row:
+                    # A OS conta em Total de OS / Total vendido pelo dia em que foi
+                    # aberta, mas o sinal caiu em outro dia (atendeu num dia, fechou
+                    # e pagou noutro): sem esta linha de R$ 0 ela sumia do próprio
+                    # dia e as linhas não batiam com o cabeçalho. Não é dinheiro:
+                    # fica fora de `transactions`, então o total recebido não muda.
+                    rows.append(self._build_row(order, None, True, placeholder_tipo="atendimento"))
 
             # Sort by date DESC, then OS id DESC
             rows.sort(key=lambda r: (r["data"] or "", r.get("numero_os") or 0), reverse=True)

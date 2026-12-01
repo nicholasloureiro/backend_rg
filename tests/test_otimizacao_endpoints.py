@@ -321,8 +321,14 @@ class TestPlanilhaPreservaValores:
         # Mesmo leitor do Financeiro: o saldo da OS legada finalizada (70) não é
         # dinheiro recebido, e o total bate com o total_amount de lá (610).
         assert resp.data["totals"]["total_recebido"] == 610.0
-        assert resp.data["count"] == 11  # OS sem dinheiro aparecem com valor 0
+        # OS sem dinheiro aparecem com valor 0; a OS que só tem indenização ganha
+        # também a linha do atendimento (R$ 0), porque conta no Total de OS.
+        assert resp.data["count"] == 12
         linhas = resp.data["results"]
+        indenizacao = sorted(
+            (row["tipo"], row["is_payment_only"]) for row in linhas if row["numero_os"] == carteira["indenizacao_sem_data"].id
+        )
+        assert indenizacao == [("atendimento", False), ("indenizacao", True)]
         zerada = [l for l in linhas if l["numero_os"] == carteira["sem_dinheiro"].id]
         assert [l["valor"] for l in zerada] == [0]
         virtual = [l for l in linhas if l["fase"] == "VIRTUAL"]
