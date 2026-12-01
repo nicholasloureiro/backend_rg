@@ -1011,6 +1011,9 @@ def _client_summary(client):
         "has_cpf": has_cpf,
         "cpf_formatted": format_cpf(client.cpf) if has_cpf else "",
         "is_infant": bool(client.is_infant),
+        # Funcionário que alugou também tem histórico; a tela usa isto para não
+        # oferecer edição de cadastro (clients/<id>/update/ recusa funcionário).
+        "person_type": client.person_type.type if client.person_type else "",
         "email": contact.email if contact else "",
         "phone": contact.phone if contact else "",
         "address": (
@@ -1064,10 +1067,15 @@ class ClientDetailAPIView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, person_id):
+        # CLIENTE, ou qualquer pessoa que seja cliente de alguma OS: o funcionário
+        # que aluga com o próprio CPF fica como locatário, e o histórico dele
+        # caía em "Erro ao carregar cliente" com este 404. Só leitura.
         client = get_object_or_404(
-            Person.objects.prefetch_related("contacts", "personsadresses_set__city"),
+            Person.objects.select_related("person_type")
+            .prefetch_related("contacts", "personsadresses_set__city")
+            .filter(models.Q(person_type__type="CLIENTE") | models.Q(service_orders__isnull=False))
+            .distinct(),
             id=person_id,
-            person_type__type="CLIENTE",
         )
         return Response(_client_summary(client))
 
