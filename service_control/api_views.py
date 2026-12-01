@@ -1474,6 +1474,7 @@ class ServiceOrderDetailAPIView(APIView):
                     "renter__person_type",
                     "event",
                     "partnership_authorized_by",
+                    "service_order_phase",
                 )
                 .prefetch_related("items__temporary_product", "items__product")
                 .get(id=order_id)
@@ -1563,6 +1564,10 @@ class ServiceOrderDetailAPIView(APIView):
                 "production_date": order.production_date,
                 "data_recusa": order.data_recusa,
                 "data_finalizado": order.data_finalizado,
+                # A fase é o que a trava do update/ lê. "Alterar fase" leva a OS a
+                # FINALIZADO sem data_finalizado, então só as datas não bastam para a
+                # tela aberta por link saber que a OS é só leitura.
+                "phase": order.service_order_phase.name if order.service_order_phase else None,
                 **_cancellation_fields(order),
                 "client": client_data,
                 "justification_refusal": order.justification_refusal,
