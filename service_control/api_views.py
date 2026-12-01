@@ -6,6 +6,7 @@ import logging
 from datetime import date, timedelta
 from decimal import Decimal
 
+from django.http import Http404
 from django.utils.dateparse import parse_date
 
 from .api_views_contracts import contract_payload
@@ -1040,6 +1041,9 @@ class ServiceOrderUpdateAPIView(APIView):
                 {"error": "Ordem de serviço não encontrada"},
                 status=status.HTTP_404_NOT_FOUND,
             )
+        except Http404:
+            # Deixa o DRF responder 404; o except abaixo transformava em 500.
+            raise
         except Exception as e:
             import traceback
             logger.error(f"Erro ao atualizar OS {order_id}: {str(e)}\n{traceback.format_exc()}")
@@ -1601,6 +1605,9 @@ class ServiceOrderMarkPaidAPIView(APIView):
                 {"error": "Ordem de serviço não encontrada"},
                 status=status.HTTP_404_NOT_FOUND,
             )
+        except Http404:
+            # Deixa o DRF responder 404; o except abaixo transformava em 500.
+            raise
         except Exception as e:
             return Response(
                 {"error": f"Erro ao marcar OS como paga: {str(e)}"},
@@ -1726,6 +1733,9 @@ class ServiceOrderRefuseAPIView(APIView):
                 {"error": "Ordem de serviço não encontrada"},
                 status=status.HTTP_404_NOT_FOUND,
             )
+        except Http404:
+            # Deixa o DRF responder 404; o except abaixo transformava em 500.
+            raise
         except Exception as e:
             return Response(
                 {"error": f"Erro ao recusar OS: {str(e)}"},
@@ -1961,6 +1971,9 @@ class ServiceOrderMarkRetrievedAPIView(APIView):
                 {"error": "Ordem de serviço não encontrada"},
                 status=status.HTTP_404_NOT_FOUND,
             )
+        except Http404:
+            # Deixa o DRF responder 404; o except abaixo transformava em 500.
+            raise
         except Exception as e:
             return Response(
                 {"error": f"Erro ao marcar OS como retirada: {str(e)}"},
@@ -2055,6 +2068,9 @@ class ServiceOrderMarkReadyAPIView(APIView):
                 {"error": "Ordem de serviço não encontrada"},
                 status=status.HTTP_404_NOT_FOUND,
             )
+        except Http404:
+            # Deixa o DRF responder 404; o except abaixo transformava em 500.
+            raise
         except Exception as e:
             return Response(
                 {"error": f"Erro ao marcar OS como pronta: {str(e)}"},
@@ -2188,6 +2204,9 @@ class ServiceOrderReturnToPendingAPIView(APIView):
             )
         except CancellationError as error:
             return Response({"error": error.message}, status=error.status_code)
+        except Http404:
+            # Deixa o DRF responder 404; o except abaixo transformava em 500.
+            raise
         except Exception as e:
             return Response(
                 {"error": f"Erro ao retornar OS para pendente: {str(e)}"},
@@ -2283,12 +2302,17 @@ class ServiceOrderDashboardAPIView(APIView):
     def get(self, request):
         """Dashboard analítico completo com métricas de ordens de serviço"""
         try:
+            # Filtro ilegível é erro de quem chamou (400), não do servidor.
+            try:
+                filters = self._parse_filters(request)
+            except ValueError as e:
+                return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+
             # Executar função de avanço de fases
             from .views import advance_service_order_phases
             advance_service_order_phases()
 
             # ========== PROCESSAR FILTROS ==========
-            filters = self._parse_filters(request)
             data_inicio, data_fim = filters["data_inicio"], filters["data_fim"]
 
             # Datas para cálculos de período
@@ -2399,6 +2423,10 @@ class ServiceOrderDashboardAPIView(APIView):
 
         # Outros filtros
         atendente_id = request.query_params.get("atendente_id")
+        try:
+            atendente_id = int(atendente_id) if atendente_id else None
+        except ValueError:
+            raise ValueError("atendente_id inválido. Use o id numérico do atendente.") from None
         tipo_cliente = request.query_params.get("tipo_cliente")
         forma_pagamento = request.query_params.get("forma_pagamento")
         canal_origem = request.query_params.get("canal_origem")
@@ -2406,7 +2434,7 @@ class ServiceOrderDashboardAPIView(APIView):
         return {
             "data_inicio": data_inicio,
             "data_fim": data_fim,
-            "atendente_id": int(atendente_id) if atendente_id else None,
+            "atendente_id": atendente_id,
             "tipo_cliente": tipo_cliente.upper() if tipo_cliente else None,
             # Chave canônica: "Crédito", "CREDITO" e "credito" filtram igual.
             "forma_pagamento": normalize_payment_method(forma_pagamento) or None,
@@ -3583,6 +3611,13 @@ class ServiceOrderListByPhaseV2APIView(APIView):
             # Filtro por data especifica (campo depende da fase)
             filter_date = request.GET.get("filter_date")
             if filter_date:
+                try:
+                    filter_date = date.fromisoformat(filter_date)
+                except ValueError:
+                    return Response(
+                        {"error": "filter_date inválida. Use AAAA-MM-DD."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
                 date_field_map = {
                     'PENDENTE': 'order_date',
                     'EM_PRODUCAO': 'production_date',
@@ -4148,6 +4183,9 @@ class ServiceOrderRefundAPIView(APIView):
                 }
             )
 
+        except Http404:
+            # Deixa o DRF responder 404; o except abaixo transformava em 500.
+            raise
         except Exception as e:
             return Response(
                 {"error": f"Erro ao lançar estorno: {str(e)}"},
@@ -4260,6 +4298,9 @@ class ServiceOrderAddPaymentAPIView(APIView):
                 }
             )
 
+        except Http404:
+            # Deixa o DRF responder 404; o except abaixo transformava em 500.
+            raise
         except Exception as e:
             return Response(
                 {"error": f"Erro ao adicionar pagamento: {str(e)}"},
@@ -4551,6 +4592,9 @@ class ServiceOrderChangePhaseAPIView(APIView):
 
         except CancellationError as error:
             return Response({"error": error.message}, status=error.status_code)
+        except Http404:
+            # Deixa o DRF responder 404; o except abaixo transformava em 500.
+            raise
         except Exception as e:
             return Response(
                 {"error": f"Erro ao alterar fase: {str(e)}"},
@@ -5306,6 +5350,9 @@ class EventUpdateAPIView(APIView):
                 {"error": "Evento não encontrado"},
                 status=status.HTTP_404_NOT_FOUND,
             )
+        except Http404:
+            # Deixa o DRF responder 404; o except abaixo transformava em 500.
+            raise
         except Exception as e:
             return Response(
                 {"error": f"Erro ao atualizar evento: {str(e)}"},
@@ -5443,6 +5490,9 @@ class EventLinkServiceOrderAPIView(APIView):
                 }
             )
 
+        except Http404:
+            # Deixa o DRF responder 404; o except abaixo transformava em 500.
+            raise
         except Exception as e:
             return Response(
                 {"error": f"Erro ao vincular OS ao evento: {str(e)}"},
