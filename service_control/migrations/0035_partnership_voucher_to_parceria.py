@@ -29,7 +29,9 @@ def parceria_back_to_voucher(apps, schema_editor):
     for order in marked.iterator(chunk_size=500):
         observations = order.observations.replace(f"\n{MARKER}", "").replace(MARKER, "")
         order.partnership_type = "VOUCHER"
-        order.observations = observations or None
+        # A ida transforma vazio e NULL no mesmo texto; a volta devolve vazio,
+        # que é o que o formulário grava.
+        order.observations = observations
         order.save(update_fields=["partnership_type", "observations"])
 
 

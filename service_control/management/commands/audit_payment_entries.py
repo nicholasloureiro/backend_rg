@@ -11,6 +11,7 @@ from django.core.management.base import BaseCommand, CommandError
 from service_control.models import ServiceOrder
 from service_control.payments import (
     entry_local_date_time,
+    is_readable_payment_date,
     normalize_payment_method,
     recompute_advance_payment,
 )
@@ -36,8 +37,8 @@ def _old_day(raw):
 class Command(BaseCommand):
     help = (
         "Relatório (somente leitura) do livro de pagamentos: lançamentos que mudam de "
-        "dia no relógio de São Paulo, formas fora da lista canônica e OS cujo valor "
-        "pago difere do livro."
+        "dia no relógio de São Paulo, formas fora da lista canônica, datas ilegíveis e "
+        "OS cujo valor pago difere do livro."
     )
 
     def add_arguments(self, parser):
@@ -58,7 +59,7 @@ class Command(BaseCommand):
             raise CommandError("Este comando só gera relatório; rode com --dry-run.")
         limit = options["limit"]
 
-        moved, unknown, drifted, unreadable = [], {}, [], []
+        moved, unknown, drifted, unreadable, bad_dates = [], {}, [], [], []
         orders = (
             ServiceOrder.objects.exclude(payment_details__isnull=True)
             .only("id", "advance_payment", "payment_details")
@@ -75,6 +76,12 @@ class Command(BaseCommand):
                 if old_day and new_day and old_day != new_day:
                     moved.append(
                         f"OS {order.id} lançamento {entry.get('id')}: {old_day} -> {new_day}"
+                    )
+                raw_date = entry.get("data")
+                # Data presente mas ilegível sai dos relatórios filtrados por período.
+                if raw_date not in (None, "") and not is_readable_payment_date(raw_date):
+                    bad_dates.append(
+                        f"OS {order.id} lançamento {entry.get('id')}: data {raw_date!r}"
                     )
                 if not _readable_amount(entry.get("amount")):
                     unreadable.append(
@@ -99,6 +106,7 @@ class Command(BaseCommand):
         self._section("Formas fora da lista canônica", unknown_lines, limit)
         self._section("OS com valor pago diferente do livro", drifted, limit)
         self._section("Lançamentos com valor ilegível", unreadable, limit)
+        self._section("Lançamentos com data ilegível", bad_dates, limit)
 
     def _section(self, title, lines, limit):
         self.stdout.write(f"{title}: {len(lines)}")
