@@ -596,7 +596,7 @@ class ServiceOrderCreateAPIView(APIView):
                 renter=person,
                 employee=employee,
                 attendant=request.user.person,
-                order_date=date.today(),
+                order_date=timezone.localdate(),
                 renter_role=order_data["papel_evento"].upper(),
                 purchase=True if order_data["tipo_servico"] in ["Compra", "Venda"] else False,
                 service_type=order_data["tipo_servico"],
@@ -1023,7 +1023,7 @@ class ServiceOrderUpdateAPIView(APIView):
                             CANCELLED,
                         ]:
                             service_order.service_order_phase = em_producao_phase
-                            service_order.production_date = date.today()
+                            service_order.production_date = timezone.localdate()
                             service_order.save()
 
             service_order.update(request.user)
@@ -1589,7 +1589,7 @@ class ServiceOrderMarkPaidAPIView(APIView):
 
             service_order.service_order_phase = finalizado_phase
             service_order.data_devolvido = timezone.now()
-            service_order.data_finalizado = date.today()
+            service_order.data_finalizado = timezone.localdate()
             service_order.save()
 
             return Response(
@@ -1717,7 +1717,7 @@ class ServiceOrderRefuseAPIView(APIView):
             service_order.service_order_phase = refused_phase
             service_order.justification_refusal = justification
             service_order.justification_reason = refusal_reason
-            service_order.data_recusa = date.today()
+            service_order.data_recusa = timezone.localdate()
             service_order.cancel(request.user)  # Atualiza date_canceled e canceled_by
 
             return Response(
@@ -1944,7 +1944,7 @@ class ServiceOrderMarkRetrievedAPIView(APIView):
                     name="FINALIZADO", defaults={"created_by": request.user}
                 )
                 service_order.service_order_phase = finalizado_phase
-                service_order.data_finalizado = date.today()
+                service_order.data_finalizado = timezone.localdate()
                 service_order.data_devolvido = timezone.now()
             else:
                 service_order.service_order_phase = aguardando_devolucao_phase
@@ -2170,7 +2170,7 @@ class ServiceOrderReturnToPendingAPIView(APIView):
             service_order.canceled_by = None
 
             if was_recusada:
-                today = date.today()
+                today = timezone.localdate()
                 service_order.data_resgate = today
                 # Ao resgatar, o atendimento passa a contar como uma venda do DIA ATUAL
                 # para fins de Dashboard/Planilha (que filtram por order_date e payment date).
@@ -2316,7 +2316,7 @@ class ServiceOrderDashboardAPIView(APIView):
             data_inicio, data_fim = filters["data_inicio"], filters["data_fim"]
 
             # Datas para cálculos de período
-            today = date.today()
+            today = timezone.localdate()
             week_start = today - timedelta(days=today.weekday())
             month_start = today.replace(day=1)
             in_10_days = today + timedelta(days=10)
@@ -2396,7 +2396,7 @@ class ServiceOrderDashboardAPIView(APIView):
 
     def _parse_filters(self, request):
         """Parse query parameters para filtros"""
-        today = date.today()
+        today = timezone.localdate()
         month_start = today.replace(day=1)
         
         # Período
@@ -3077,7 +3077,7 @@ class ServiceOrderAttendantMetricsAPIView(APIView):
         try:
             from accounts.models import Person, PersonType
 
-            today = date.today()
+            today = timezone.localdate()
             week_start = today - timedelta(days=today.weekday())
             month_start = today.replace(day=1)
 
@@ -3239,7 +3239,7 @@ class ServiceOrderListByPhaseAPIView(APIView):
     def get(self, request, phase_name):
         """Listar ordens de serviço por fase com dados completos do cliente"""
         try:
-            today = date.today()
+            today = timezone.localdate()
 
             _refuse_orders_with_past_event(today)
 
@@ -3365,7 +3365,7 @@ class ServiceOrderPhaseCountsAPIView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        today = date.today()
+        today = timezone.localdate()
         _refuse_orders_with_past_event(today)
 
         phases = {
@@ -3524,7 +3524,7 @@ class ServiceOrderListByPhaseV2APIView(APIView):
                 page_size = 20
             page_size = min(page_size, MAX_PHASE_PAGE_SIZE)
 
-            today = date.today()
+            today = timezone.localdate()
 
             _refuse_orders_with_past_event(today)
 
@@ -5249,7 +5249,7 @@ class ServiceOrderPreTriageAPIView(APIView):
                 renter=person,
                 employee=atendente,
                 attendant=request.user.person,
-                order_date=date.today(),
+                order_date=timezone.localdate(),
                 renter_role=data.get("papel_evento", "").upper(),
                 purchase=purchase,
                 service_type=tipo_servico,  # Pode ser None
@@ -5474,7 +5474,7 @@ class EventLinkServiceOrderAPIView(APIView):
             event_day = event.event_date
             if event_day and hasattr(event_day, "date"):
                 event_day = event_day.date()
-            if event_day and event_day < date.today():
+            if event_day and event_day < timezone.localdate():
                 warning = (
                     f"O evento '{event.name}' já passou ({event_day.strftime('%d/%m/%Y')}). "
                     "Confira se é o evento certo."
@@ -5559,9 +5559,7 @@ class EventListWithStatusAPIView(APIView):
     def get(self, request):
         """Listar eventos com contagem de OS e status"""
         try:
-            from datetime import date
-
-            today = date.today()
+            today = timezone.localdate()
 
             # Paginação
             try:
@@ -5741,9 +5739,7 @@ class EventDetailAPIView(APIView):
     def get(self, request, event_id):
         """Detalhar evento específico com contagem de OS, status e dados das OS vinculadas"""
         try:
-            from datetime import date
-
-            today = date.today()
+            today = timezone.localdate()
 
             # Buscar o evento específico
             event = get_object_or_404(Event, id=event_id)

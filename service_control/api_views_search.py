@@ -5,9 +5,8 @@ lista inteira de eventos abertos e filtrava no navegador. Estas rotas buscam no
 banco e devolvem só o que a tela precisa (sem itens).
 """
 
-from datetime import date
-
 from django.db import models
+from django.utils import timezone
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter, extend_schema
 from rest_framework.permissions import IsAuthenticated
@@ -125,7 +124,7 @@ class ServiceOrderSearchAPIView(APIView):
         if count == 0:
             return Response(empty)
         start = (page - 1) * page_size
-        today = date.today()
+        today = timezone.localdate()
         return Response({
             "count": count,
             "page": page,
@@ -156,7 +155,7 @@ class EventSearchAPIView(APIView):
     def get(self, request):
         q = (request.GET.get("q") or "").strip()
         limit = _positive_int(request.GET.get("limit"), DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE)
-        today = date.today()
+        today = timezone.localdate()
 
         events = annotate_event_counts(Event.objects.all())
         if q:
