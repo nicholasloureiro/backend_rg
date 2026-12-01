@@ -39,6 +39,10 @@ EVENT_FINISHED_PHASES = ("FINALIZADO", CANCELLED)
 # OS que tiram o evento da lista de eventos abertos (events/open).
 EVENT_CLOSED_PHASES = ("FINALIZADO", "RECUSADA", CANCELLED)
 
+# OS encerradas: só um administrador altera (edição, rascunho). Para o resto da
+# equipe são só leitura, como a tela já mostrava.
+CLOSED_FOR_STAFF_PHASES = ("FINALIZADO", "RECUSADA", CANCELLED)
+
 # OS que ainda prende um evento passado em "POSSUI PENDÊNCIAS".
 IN_PROGRESS_PHASES = (
     "PENDENTE",

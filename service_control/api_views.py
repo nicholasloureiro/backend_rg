@@ -65,6 +65,7 @@ from .payments import (
 from .phases import (
     AUTO_REFUSAL_JUSTIFICATION,
     CANCELLED,
+    CLOSED_FOR_STAFF_PHASES,
     EVENT_CLOSED_PHASES,
     EVENT_FINISHED_PHASES,
     IN_PROGRESS_PHASES,
@@ -166,6 +167,13 @@ MAX_PHASE_PAGE_SIZE = 200
 PAYMENT_DATE_ERROR = "Data do pagamento inválida. Use AAAA-MM-DD ou data e hora ISO."
 ADD_PAYMENT_TIPOS = ("sinal", "parcial", "restante")
 ADD_PAYMENT_TIPO_ERROR = "Tipo do pagamento inválido. Use sinal, parcial ou restante."
+MSG_CLOSED_ORDER_ADMIN_ONLY = (
+    "OS finalizada, recusada ou cancelada: só um administrador pode alterar. Peça a um administrador para corrigir."
+)
+
+
+def _request_is_admin(request):
+    return requester_is_admin(request.user)
 
 
 def _first_error(errors, path=""):
@@ -742,6 +750,14 @@ class ServiceOrderUpdateAPIView(APIView):
         """Atualizar ordem de serviço com dados do frontend"""
         try:
             service_order = get_object_or_404(ServiceOrder, id=order_id)
+
+            # OS encerrada é só leitura para quem não é administrador. A tela já
+            # escondia o formulário, mas a API aceitava: um rascunho de atendente
+            # baixou o total de uma OS FINALIZADA para R$ 1,00 e reescreveu o total
+            # vendido de um período fechado. Vale para o rascunho também.
+            phase = service_order.service_order_phase
+            if phase and phase.name in CLOSED_FOR_STAFF_PHASES and not _request_is_admin(request):
+                return Response({"error": MSG_CLOSED_ORDER_ADMIN_ONLY}, status=status.HTTP_403_FORBIDDEN)
 
             # Draft mode — salva dados parciais sem validação
             is_draft = request.query_params.get("draft", "").lower() == "true"
