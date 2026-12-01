@@ -770,6 +770,19 @@ class FrontendClientSerializer(serializers.Serializer):
     enderecos = FrontendAddressSerializer(
         many=True, required=False, help_text="Lista de endereços"
     )
+    id = serializers.IntegerField(
+        required=False,
+        allow_null=True,
+        help_text="Id do cadastro escolhido. Igual ao dono do CPF = usar o cadastro existente.",
+    )
+    usar_cliente_existente = serializers.BooleanField(
+        required=False,
+        default=False,
+        help_text=(
+            "CPF de outra pessoa: true vincula a OS ao cadastro existente sem mudar "
+            "nome nem CPF dele; sem isso o servidor responde 409 cpf_ja_cadastrado."
+        ),
+    )
 
 
 class FrontendServiceOrderUpdateSerializer(serializers.Serializer):
@@ -779,6 +792,9 @@ class FrontendServiceOrderUpdateSerializer(serializers.Serializer):
         required=False, help_text="Dados da ordem de serviço"
     )
     cliente = FrontendClientSerializer(required=False, help_text="Dados do cliente")
+    usar_cliente_existente = serializers.BooleanField(
+        required=False, default=False, help_text="O mesmo que cliente.usar_cliente_existente."
+    )
 
     # Serializers for finance summary endpoint
 class ServiceOrderFinanceTransactionSerializer(serializers.Serializer):

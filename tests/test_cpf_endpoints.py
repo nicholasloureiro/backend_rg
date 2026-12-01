@@ -147,21 +147,30 @@ class TestCpfCallersNormalize:
     def test_os_create_accepts_formatted_cpf_and_reuses_the_client(
         self, admin_client, admin_user, client_person, phases
     ):
+        payload = {
+            "cliente_nome": "OUTRO NOME",
+            "cpf": " 529.982.247-25 ",
+            "atendente": admin_user.name,
+            "origem": "CLIENTE",
+            "tipo_servico": "Aluguel",
+            "papel_evento": "NOIVO",
+        }
+        # O CPF formatado é reconhecido como o do cliente existente: sem a
+        # escolha explícita a resposta é 409 (ver test_cpf_owner_protection).
+        response = admin_client.post("/api/v1/service-orders/create/", payload, format="json")
+        assert response.status_code == 409, response.content
+        assert response.data["person"]["id"] == client_person.id
+
         response = admin_client.post(
             "/api/v1/service-orders/create/",
-            {
-                "cliente_nome": "OUTRO NOME",
-                "cpf": " 529.982.247-25 ",
-                "atendente": admin_user.name,
-                "origem": "CLIENTE",
-                "tipo_servico": "Aluguel",
-                "papel_evento": "NOIVO",
-            },
+            {**payload, "usar_cliente_existente": True},
             format="json",
         )
         assert response.status_code == 201, response.content
         order = ServiceOrder.objects.get(id=response.data["order_id"])
         assert order.renter_id == client_person.id
+        client_person.refresh_from_db()
+        assert client_person.name == "CLIENTE TESTE"
 
     def test_pre_triage_accepts_cpf_as_number(self, admin_client, phases):
         response = admin_client.post(
