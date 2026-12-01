@@ -5,10 +5,9 @@ Views API para o app accounts
 import re
 
 from django.contrib.auth import authenticate
-from django.contrib.auth.models import User
-from django.core.paginator import Paginator, EmptyPage
-from django.shortcuts import get_object_or_404
+from django.core.paginator import EmptyPage, Paginator
 from django.db import models, transaction
+from django.shortcuts import get_object_or_404
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiExample, OpenApiParameter, extend_schema
 from rest_framework import status
@@ -18,14 +17,12 @@ from rest_framework.views import APIView
 from rest_framework_simplejwt.tokens import RefreshToken
 from rest_framework_simplejwt.views import TokenRefreshView
 
-from .models import City, Person, PersonsAdresses, PersonsContacts, PersonType
 from .client_identity import cpf_owner, cpf_taken_response, is_client
-from .utils import format_cpf, is_placeholder_cpf, normalize_cpf, validate_cpf
+from .models import City, Person, PersonsAdresses, PersonsContacts, PersonType
 from .serializers import (
     ClientListSerializer,
     ClientRegisterSerializer,
     ClientSearchSerializer,
-    ClientSerializer,
     ClientUpdateSerializer,
     EmployeeRegisterSerializer,
     EmployeeToggleStatusSerializer,
@@ -33,6 +30,7 @@ from .serializers import (
     PasswordResetSerializer,
     PersonSerializer,
 )
+from .utils import format_cpf, is_placeholder_cpf, normalize_cpf, validate_cpf
 
 
 @extend_schema(
@@ -228,116 +226,6 @@ class LogoutAPIView(APIView):
             return Response(
                 {"error": f"Token inválido - {str(e)}"},
                 status=status.HTTP_400_BAD_REQUEST,
-            )
-
-
-@extend_schema(
-    tags=["auth"],
-    summary="Registro de usuário",
-    description="Cria uma nova conta de usuário",
-    request={
-        "application/json": {
-            "type": "object",
-            "properties": {
-                "username": {"type": "string", "description": "Nome de usuário"},
-                "password": {"type": "string", "description": "Senha"},
-                "password_confirm": {
-                    "type": "string",
-                    "description": "Confirmação da senha",
-                },
-                "name": {"type": "string", "description": "Nome completo"},
-                "cpf": {"type": "string", "description": "CPF"},
-                "email": {"type": "string", "format": "email", "description": "Email"},
-                "phone": {"type": "string", "description": "Telefone"},
-            },
-            "required": [
-                "username",
-                "password",
-                "password_confirm",
-                "name",
-                "cpf",
-                "email",
-                "phone",
-            ],
-        }
-    },
-    responses={
-        200: {
-            "description": "Usuário criado com sucesso",
-            "type": "object",
-            "properties": {
-                "success": {"type": "boolean"},
-                "access": {"type": "string", "description": "Access token JWT"},
-                "refresh": {"type": "string", "description": "Refresh token JWT"},
-                "user": {
-                    "type": "object",
-                    "properties": {
-                        "id": {"type": "integer"},
-                        "username": {"type": "string"},
-                        "name": {"type": "string"},
-                    },
-                },
-            },
-        },
-        400: {"description": "Dados inválidos ou usuário já existe"},
-    },
-)
-class RegisterAPIView(APIView):
-    permission_classes = [AllowAny]
-
-    def post(self, request):
-        """Registro de novo usuário via API"""
-        username = request.data.get("username")
-        password = request.data.get("password")
-        password_confirm = request.data.get("password_confirm")
-        name = request.data.get("name")
-        cpf = normalize_cpf(request.data.get("cpf"))
-        email = (request.data.get("email") or "").strip()
-        phone = request.data.get("phone")
-
-        # Tratar email vazio como None
-        if not email:
-            email = None
-
-        errors = {}
-
-        if password != password_confirm:
-            errors["password_error"] = "As senhas não coincidem."
-        if User.objects.filter(username=username).exists():
-            errors["username_error"] = "Nome de usuário já está em uso."
-        # Normaliza antes de procurar: "529.982.247-25" e "52998224725" são o mesmo CPF.
-        if not validate_cpf(cpf):
-            errors["cpf_error"] = "CPF inválido."
-        elif Person.objects.filter(cpf=cpf).exists():
-            errors["cpf_error"] = "CPF já cadastrado."
-
-        if errors:
-            return Response({"errors": errors}, status=status.HTTP_400_BAD_REQUEST)
-
-        try:
-            user = User.objects.create_user(username=username, password=password)
-            employee_type, _ = PersonType.objects.get_or_create(type="ATENDENTE")
-            person = Person.objects.create(
-                user=user, name=name, cpf=cpf, person_type=employee_type
-            )
-            # Criar contato (emails e telefones podem ser compartilhados)
-            PersonsContacts.objects.create(email=email, phone=phone, person=person)
-
-            # Gerar tokens JWT
-            refresh = RefreshToken.for_user(user)
-
-            return Response(
-                {
-                    "success": True,
-                    "access": str(refresh.access_token),
-                    "refresh": str(refresh),
-                    "user": {"id": user.id, "username": user.username, "name": name},
-                }
-            )
-        except Exception as e:
-            return Response(
-                {"error": f"Erro ao criar usuário: {str(e)}"},
-                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
 
 
@@ -1208,7 +1096,9 @@ class ClientListAPIView(APIView):
 
 
 class PasswordResetAPIView(APIView):
-    permission_classes = [AllowAny]
+    # Troca a senha de quem está logado: anônimo não tem senha antiga para conferir
+    # (antes caía num 500 ao chamar check_password no AnonymousUser).
+    permission_classes = [IsAuthenticated]
     serializer_class = PasswordResetSerializer
 
     def post(self, request):
@@ -1234,10 +1124,10 @@ class PasswordResetAPIView(APIView):
             user.save()
 
             return Response(
+                # Sem devolver a senha: a resposta fica em logs, proxies e no devtools.
                 {
                     "success": True,
                     "message": "Senha alterada com sucesso",
-                    "new_password": new_password,
                 }
             )
 

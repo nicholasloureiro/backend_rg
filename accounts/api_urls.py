@@ -23,14 +23,14 @@ from .api_views import (
     LogoutAPIView,
     PasswordResetAPIView,
     RefreshTokenAPIView,
-    RegisterAPIView,
     UserSelfUpdateAPIView,
 )
 
 urlpatterns = [
     # Autenticação
     path("auth/login/", LoginAPIView.as_view(), name="api_login"),
-    path("auth/register/", RegisterAPIView.as_view(), name="api_register"),
+    # auth/register/ foi removido: criava um ATENDENTE e devolvia JWT para qualquer
+    # anônimo. Funcionário novo só por employees/register/ (administrador).
     path("auth/refresh/", RefreshTokenAPIView.as_view(), name="api_refresh"),
     path("auth/logout/", LogoutAPIView.as_view(), name="api_logout"),
     path("auth/me/", GetUserMeAPIView.as_view(), name="api_user_me"),

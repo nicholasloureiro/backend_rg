@@ -126,21 +126,6 @@ class TestNo500OnAnyCpfInput:
         )
         assert response.status_code in (200, 400), response.content
 
-    @pytest.mark.parametrize("cpf", WEIRD_CPFS)
-    def test_auth_register(self, api_client, db, cpf):
-        response = api_client.post(
-            "/api/v1/auth/register/",
-            {
-                "username": "novo",
-                "password": "abc12345",
-                "password_confirm": "abc12345",
-                "name": "NOVO",
-                "cpf": cpf,
-            },
-            format="json",
-        )
-        assert response.status_code in (200, 201, 400), response.content
-
 
 @pytest.mark.django_db
 class TestCpfCallersNormalize:
@@ -223,20 +208,15 @@ class TestCpfCallersNormalize:
         assert response.status_code == 200
         assert response.data["id"] == infant.id
 
-    def test_auth_register_rejects_duplicate_formatted_cpf(self, api_client, client_person):
-        response = api_client.post(
-            "/api/v1/auth/register/",
-            {
-                "username": "novo",
-                "password": "abc12345",
-                "password_confirm": "abc12345",
-                "name": "NOVO",
-                "cpf": "529.982.247-25",
-            },
+    # auth/register/ was removed (public sign-up handed out staff tokens); the same
+    # duplicate check now lives only on the admin's employees/register/.
+    def test_employee_register_rejects_duplicate_formatted_cpf(self, admin_client, client_person):
+        response = admin_client.post(
+            "/api/v1/employees/register/",
+            {"name": "NOVO", "cpf": "529.982.247-25", "role": "ATENDENTE"},
             format="json",
         )
-        assert response.status_code == 400
-        assert response.data["errors"]["cpf_error"] == "CPF já cadastrado."
+        assert response.status_code == 400, response.content
 
 
 @pytest.mark.django_db

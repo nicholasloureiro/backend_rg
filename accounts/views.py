@@ -6,7 +6,7 @@
 #
 # Views removidas:
 # - login_view() -> LoginAPIView
-# - register_view() -> RegisterAPIView
+# - register_view() -> (removido: cadastro público dava acesso de funcionário)
 # - logout_view() -> (não necessário em API REST)
 # - city_search() -> CitySearchAPIView
 # - employee_redirect_view() -> (removido - não necessário)
@@ -22,7 +22,6 @@
 #
 # Todas as funcionalidades agora estão disponíveis via API REST:
 # - /api/v1/auth/login/
-# - /api/v1/auth/register/
 # - /api/v1/auth/password-reset/
 # - /api/v1/cities/search/
 # - /api/v1/employees/register/
