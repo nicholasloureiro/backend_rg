@@ -84,6 +84,8 @@ The draft keeps answering 200 and returns the same text as a `cpf_ja_cadastrado`
 - `POST clients/register/` only creates. A CPF that already exists → the same 409 body. It no longer updates anybody.
 - `PUT|PATCH clients/<id>/update/` (new) edits a client by id: name, phone, e-mail, address; an absent field stays as it is. Editing only the phone keeps the e-mail shown (the new contact row carries the untouched value). The CPF is not changed here: the client's own CPF (any format), an empty value or the infant identifier are accepted and ignored; someone else's CPF → 409 `cpf_ja_cadastrado`; any other CPF → 400 `cpf_alterado`, pointing to Editar CPF.
 - `PUT clients/<id>/update-cpf/` (admin) is the only way to change a client's CPF. Someone else's CPF → 409 with the same body (it was a 400 with free text).
+- A client without CPF, or with an infant identifier (`CRIANCA-`/`INFANT-`), is edited the same way without sending a CPF; an empty CPF or the identifier echoed back is not an error. Digits read out of the identifier are not "the client's own CPF".
+- `clients/list/` and `clients/<id>/` add `has_cpf` (a valid 11-digit CPF), `cpf_formatted` (`""` otherwise) and `is_infant`, so the form never derives digits from `CRIANCA-…`. `cpf` still carries the stored value.
 - Employees are never edited through client endpoints: `update/` and `update-cpf/` answer 403 for any non-`CLIENTE` person.
 
 ### Consequences

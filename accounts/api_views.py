@@ -1054,10 +1054,17 @@ def _client_summary(client):
     """Dados do cliente nas respostas de listagem e detalhe."""
     contact = _latest_dated_or_highest_id(client.contacts.all())
     address = _latest_dated_or_highest_id(client.personsadresses_set.all())
+    # cpf segue com o valor gravado (o identificador de criança inclusive);
+    # has_cpf/cpf_formatted dizem ao formulário se há CPF de verdade, para ele
+    # não tirar dígitos de "CRIANCA-…".
+    has_cpf = validate_cpf(client.cpf)
     return {
         "id": client.id,
         "name": client.name,
         "cpf": client.cpf,
+        "has_cpf": has_cpf,
+        "cpf_formatted": format_cpf(client.cpf) if has_cpf else "",
+        "is_infant": bool(client.is_infant),
         "email": contact.email if contact else "",
         "phone": contact.phone if contact else "",
         "address": (
@@ -1677,7 +1684,11 @@ class ClientUpdateAPIView(APIView):
         cpf_raw = data.get("cpf")
         if cpf_raw and not is_placeholder_cpf(cpf_raw):
             cpf = normalize_cpf(cpf_raw)
-            if cpf and cpf != normalize_cpf(person.cpf):
+            # O identificador de criança tem dígitos ("CRIANCA-0A1B…" → "01…"):
+            # lido como CPF, os dígitos que o formulário tirasse dele passariam
+            # por "o CPF do próprio cliente".
+            stored = "" if is_placeholder_cpf(person.cpf) else normalize_cpf(person.cpf)
+            if cpf and cpf != stored:
                 owner = cpf_owner(cpf, exclude=person) if validate_cpf(cpf) else None
                 if owner:
                     return cpf_taken_response(owner)

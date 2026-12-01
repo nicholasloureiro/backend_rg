@@ -243,6 +243,12 @@ class ClientSerializer(serializers.Serializer):
     is_infant = serializers.BooleanField(
         help_text="Se True, cliente é infantil e CPF é um identificador CRIANCA-xxx"
     )
+    has_cpf = serializers.BooleanField(
+        help_text="True só com CPF válido de 11 dígitos (falso para criança ou sem CPF)"
+    )
+    cpf_formatted = serializers.CharField(
+        allow_blank=True, help_text="000.000.000-00, ou vazio quando has_cpf é falso"
+    )
     email = serializers.CharField()
     phone = serializers.CharField()
     address = serializers.DictField(required=False, allow_null=True)
