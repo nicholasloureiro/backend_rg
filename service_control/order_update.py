@@ -9,7 +9,7 @@ from decimal import Decimal
 
 from accounts.models import Person
 
-from .models import Event, ServiceOrder
+from .models import ContractTemplate, Event, ServiceOrder
 from .payments import (
     MAX_PARCELAS,
     PaymentLedgerError,
@@ -148,6 +148,37 @@ def apply_event(order, os_data):
         raise OrderUpdateError(
             f"Evento {event_id} não encontrado.", code="evento_invalido"
         ) from None
+
+
+def apply_contract_template(order, os_data, user):
+    """contract_template_id: só administrador move a OS para outra versão do contrato.
+
+    O formulário pode reenviar a versão que a OS já tem; isso não é troca e vale
+    para qualquer funcionário. null/ausente mantém.
+    """
+    raw = os_data.get("contract_template_id")
+    if raw in (None, ""):
+        return
+    if order.contract_template_id is not None and str(raw) == str(order.contract_template_id):
+        return
+    if not requester_is_admin(user):
+        raise OrderUpdateError(
+            "Apenas administradores podem trocar a versão do contrato da OS.",
+            code="contrato_requer_admin",
+            status_code=403,
+        )
+    try:
+        order.contract_template = ContractTemplate.objects.get(id=int(raw))
+    except (ContractTemplate.DoesNotExist, TypeError, ValueError):
+        raise OrderUpdateError(
+            "Versão de contrato não encontrada.", code="contrato_invalido"
+        ) from None
+
+
+def assign_current_contract(order):
+    """Na primeira gravação estrita a OS guarda a versão vigente do contrato."""
+    if order.contract_template_id is None:
+        order.contract_template = ContractTemplate.objects.filter(is_current=True).first()
 
 
 def check_total_allowed(order):

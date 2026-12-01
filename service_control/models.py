@@ -179,6 +179,14 @@ class ServiceOrder(BaseModel):
         blank=True,
         help_text="Parte do valor retido que não virou crédito (multa da cláusula 3)",
     )
+    # Versão que o cliente assinou: editar o contrato depois não muda a OS.
+    contract_template = models.ForeignKey(
+        "ContractTemplate",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="service_orders",
+    )
 
     class Meta:
         db_table = "service_orders"

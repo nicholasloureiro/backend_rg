@@ -30,6 +30,20 @@ def serialize_template(t):
     }
 
 
+def contract_payload(order):
+    """Contrato impresso na OS: a versão dela, ou a vigente enquanto não tem uma."""
+    template = order.contract_template or ContractTemplate.objects.filter(is_current=True).first()
+    if template is None:
+        return None
+    return {
+        "id": template.id,
+        "version": template.version,
+        "title": template.title,
+        "clauses": template.clauses,
+        "declarations": template.declarations,
+    }
+
+
 def _non_empty_str(value):
     return isinstance(value, str) and bool(value.strip())
 

@@ -714,6 +714,12 @@ class FrontendOrderServiceSerializer(serializers.Serializer):
         error_messages=INTEGER_ERRORS,
         help_text="Evento vinculado (null desvincula; ausente mantém)",
     )
+    contract_template_id = serializers.IntegerField(
+        required=False,
+        allow_null=True,
+        error_messages=INTEGER_ERRORS,
+        help_text="Versão do contrato da OS (só administrador troca; null mantém)",
+    )
 
 
 class FrontendContactSerializer(serializers.Serializer):

@@ -8,14 +8,17 @@ from decimal import Decimal
 
 from django.utils.dateparse import parse_date
 
+from .api_views_contracts import contract_payload
 from .cancellation import CancellationError, undo_cancellation
 from .order_items import drop_overlong_entries, replace_order_items, serialize_order_items
 from .order_update import (
     OrderUpdateError,
+    apply_contract_template,
     apply_event,
     apply_partnership,
     apply_payment_draft,
     apply_payment_strict,
+    assign_current_contract,
     check_total_allowed,
 )
 from .payments import (
@@ -717,6 +720,7 @@ class ServiceOrderUpdateAPIView(APIView):
                 try:
                     apply_event(service_order, os_data)
                     apply_partnership(service_order, os_data, request.user)
+                    apply_contract_template(service_order, os_data, request.user)
                     if "pagamento" in os_data:
                         apply_payment_strict(service_order, os_data["pagamento"])
                     total_sent = os_data.get("pagamento", {}).get("total") is not None
@@ -967,6 +971,7 @@ class ServiceOrderUpdateAPIView(APIView):
                 strict=True,
             )
 
+            assign_current_contract(service_order)
             service_order.save()
 
             # Mover para EM_PRODUCAO apenas se for atualização COMPLETA e NÃO for rascunho
@@ -1097,6 +1102,10 @@ class ServiceOrderUpdateAPIView(APIView):
                 warn(error)
             try:
                 apply_partnership(service_order, os_data, request.user)
+            except OrderUpdateError as error:
+                warn(error)
+            try:
+                apply_contract_template(service_order, os_data, request.user)
             except OrderUpdateError as error:
                 warn(error)
 
@@ -1456,6 +1465,7 @@ class ServiceOrderDetailAPIView(APIView):
             # Adicionar dados completos ao response
             order_data.update({"ordem_servico": ordem_servico_data})
             order_data["vouchers"] = _order_vouchers(order)
+            order_data["contrato"] = contract_payload(order)
 
             return Response(order_data)
 
