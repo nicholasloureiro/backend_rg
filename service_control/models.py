@@ -199,6 +199,10 @@ class ServiceOrder(BaseModel):
         # Calcula automaticamente o valor restante
         if self.total_value is not None and self.advance_payment is not None:
             self.remaining_payment = self.total_value - self.advance_payment
+        if self._state.adding and self.contract_template_id is None and not self.is_virtual:
+            # O contrato vale desde a triagem: a OS impressa para assinar antes de
+            # finalizar não pode trocar de texto quando sai uma versão nova.
+            self.contract_template = ContractTemplate.objects.filter(is_current=True).first()
         super().save(*args, **kwargs)
 
     def is_atrasada(self):
