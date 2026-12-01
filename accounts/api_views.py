@@ -2,6 +2,8 @@
 Views API para o app accounts
 """
 
+import re
+
 from django.contrib.auth import authenticate
 from django.contrib.auth.models import User
 from django.core.paginator import Paginator, EmptyPage
@@ -1039,6 +1041,8 @@ class ClientSearchAPIView(APIView):
 
 
 MAX_CLIENT_PAGE_SIZE = 200
+# Busca que só tem dígitos e pontuação de CPF (ponto, hífen, barra, espaço).
+CPF_LIKE_SEARCH = re.compile(r"[\d.\-/\s]*\d[\d.\-/\s]*")
 
 
 def _latest_dated_or_highest_id(records):
@@ -1105,7 +1109,10 @@ def _client_summary(client):
             name="search",
             type=OpenApiTypes.STR,
             location=OpenApiParameter.QUERY,
-            description="Pesquisa livre (ILIKE) em nome, CPF, email ou telefone",
+            description=(
+                "Pesquisa livre (ILIKE) em nome, CPF, email ou telefone. CPF com máscara "
+                "(inteiro ou parte) também acha: a busca compara só os dígitos."
+            ),
             required=False,
         ),
     ],
@@ -1157,12 +1164,17 @@ class ClientListAPIView(APIView):
             search = request.GET.get("search")
             if search:
                 search = search.strip()
-                clients = clients.filter(
+                query = (
                     models.Q(name__icontains=search)
                     | models.Q(cpf__icontains=search)
                     | models.Q(contacts__email__icontains=search)
                     | models.Q(contacts__phone__icontains=search)
-                ).distinct()
+                )
+                # O CPF é gravado só com dígitos; digitado com máscara ("529.982",
+                # "247-25") o ILIKE do texto não achava ninguém.
+                if CPF_LIKE_SEARCH.fullmatch(search):
+                    query |= models.Q(cpf__icontains=normalize_cpf(search))
+                clients = clients.filter(query).distinct()
 
             # Ordenar para evitar warning de paginação
             clients = clients.order_by('id')
