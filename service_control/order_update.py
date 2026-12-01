@@ -277,6 +277,11 @@ def apply_payment_strict(order, pagamento):
                     legacy_date=order.order_date,
                 )
             except PaymentLedgerError as error:
+                if frozen is not None:
+                    # Na cancelada o motivo que vale é o cancelamento, não o livro.
+                    raise OrderUpdateError(
+                        CANCELLED_PAYMENT_ERROR, code="pagamento_os_cancelada"
+                    ) from error
                 raise OrderUpdateError(str(error), code="pagamento_recusado") from error
         legacy_sinal_total = sinal.get("total")
     elif isinstance(sinal, (int, float, Decimal)):
@@ -355,6 +360,7 @@ def apply_payment_draft(order, pagamento):
             order.total_value = total
 
     legacy_sinal_total = None
+    cancelled_refusal = False
     sinal = pagamento.get("sinal")
     if isinstance(sinal, dict):
         items = sinal.get("pagamentos")
@@ -368,7 +374,11 @@ def apply_payment_draft(order, pagamento):
                     legacy_date=order.order_date,
                 )
             except PaymentLedgerError as error:
-                refuse(str(error))
+                if frozen is None:
+                    refuse(str(error))
+                else:
+                    # Na cancelada o motivo que vale é o cancelamento (aviso no fim).
+                    cancelled_refusal = True
         raw_sinal_total = sinal.get("total")
         if raw_sinal_total not in (None, ""):
             legacy_sinal_total = to_amount(raw_sinal_total)
@@ -376,7 +386,7 @@ def apply_payment_draft(order, pagamento):
                 refuse()
 
     sync_paid_from_ledger(order, legacy_sinal_total)
-    if frozen is not None and _frozen_money(order) != frozen:
+    if frozen is not None and (cancelled_refusal or _frozen_money(order) != frozen):
         # Rascunho não falha: o dinheiro volta ao que era e o aviso explica por quê.
         order.payment_details, order.advance_payment, order.payment_method = frozen_fields
         warnings.append(

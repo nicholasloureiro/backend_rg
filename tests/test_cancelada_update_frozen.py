@@ -222,3 +222,29 @@ class TestDraftUpdateOnCancelled:
         codes = [w["code"] for w in response.json()["warnings"]]
         assert "pagamento_os_cancelada" in codes
         assert _money(order) == before
+
+    def test_ambiguous_extra_row_reports_the_cancellation_rule(
+        self, admin_client, attendant_user, client_person, cancel_reason
+    ):
+        """Com estorno no livro, a linha sem id já era recusada; o aviso certo é o da OS cancelada."""
+        order = _cancelled(admin_client, client_person, attendant_user, cancel_reason)
+        order.payment_details = order.payment_details + [{
+            "id": "est", "amount": 20.0, "forma_pagamento": "pix", "tipo": "estorno",
+            "data": "2026-11-12T10:00:00-03:00",
+        }]
+        order.advance_payment = Decimal("180")
+        order.save()
+        before = _money(order)
+        draft = _put(
+            admin_client, order,
+            {"sinal": {"pagamentos": [{"amount": 500, "forma_pagamento": "dinheiro"}]}},
+            draft=True,
+        )
+        assert [w["code"] for w in draft.json()["warnings"]] == ["pagamento_os_cancelada"]
+        strict = _put(
+            admin_client, order,
+            {"sinal": {"pagamentos": [{"amount": 500, "forma_pagamento": "dinheiro"}]}},
+        )
+        assert strict.status_code == 400
+        assert strict.json()["error"] == FROZEN_ERROR
+        assert _money(order) == before
