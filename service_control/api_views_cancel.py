@@ -23,7 +23,10 @@ from .vouchers import VoucherError, issue_cancellation_voucher
         "EM_PRODUCAO, AGUARDANDO_RETIRADA, AGUARDANDO_DEVOLUCAO e, com pagamento, "
         "PENDENTE/RECUSADA. Estorno > 0 exige ADMINISTRADOR. Corpo: {reason_id, "
         "justification?, estorno?: {amount, forma_pagamento, data?, motivo?}, "
-        "generate_voucher? (padrão true), voucher_amount? (0..retido)}."
+        "generate_voucher? (padrão true), voucher_amount? (0..retido; ausente = "
+        "sugestão da cláusula 3, a mesma da prévia, menos o estorno)}. Quem não é "
+        "ADMINISTRADOR só pode omitir voucher_amount ou mandar exatamente a sugestão, "
+        "e não pode mandar generate_voucher=false (403)."
     ),
     request=OpenApiTypes.OBJECT,
     responses={200: OpenApiTypes.OBJECT},

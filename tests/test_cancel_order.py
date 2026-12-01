@@ -211,11 +211,12 @@ class TestCancelOrder:
         assert order.service_order_phase.name == "AGUARDANDO_RETIRADA"
 
     def test_voucher_amount_sets_multa(
-        self, attendant_client, attendant_user, client_person, cancel_reason
+        self, admin_client, attendant_user, client_person, cancel_reason
     ):
+        # Só o administrador muda o crédito da cláusula 3 (test_cancel_credit_rule.py).
         order = _order(client_person, attendant_user)
         response = _cancel(
-            attendant_client, order, reason_id=cancel_reason.id, voucher_amount="80.00"
+            admin_client, order, reason_id=cancel_reason.id, voucher_amount="80.00"
         )
         assert response.status_code == 200, response.json()
         body = response.json()

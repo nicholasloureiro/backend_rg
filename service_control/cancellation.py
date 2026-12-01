@@ -124,22 +124,50 @@ def cancel_preview(order, today):
     OS que o cancel/ recusaria (já cancelada, fase errada, sem pagamento) levanta
     CancellationError: uma sugestão de multa para ela só confunde a tela.
     """
-    _check_phase(order, net_paid(order))
-    paid = max(net_paid(order), Decimal("0"))
+    paid = net_paid(order)
+    _check_phase(order, paid)
+    terms = clause3_terms(order, paid, today)
+    return {
+        "valor_pago": _money(terms["paid"]),
+        "total_value": _money(terms["total"]),
+        "retirada_date": order.retirada_date,
+        "dias_ate_retirada": terms["days"],
+        "multa_percentual": terms["percent"],
+        "multa_sugerida": _money(terms["fine"]),
+        "voucher_sugerido": _money(terms["voucher"]),
+        "voucher_expira_em": default_expiry(today),
+    }
+
+
+def clause3_terms(order, paid, today):
+    """Multa e voucher da cláusula 3 para a OS como está antes do cancelamento.
+
+    Única conta usada pela prévia e pelo cancel/: se cada um calculasse a sua, a
+    tela mostraria um voucher e o servidor gravaria outro.
+    """
+    paid = max(paid, Decimal("0"))
     total = Decimal(str(order.total_value or 0))
     days = (order.retirada_date - today).days if order.retirada_date else None
     percent = FINE_PERCENT if days is not None and days < FINE_WINDOW_DAYS else 0
     fine = min((total * percent / 100).quantize(CENTS), paid)
     return {
-        "valor_pago": _money(paid),
-        "total_value": _money(total),
-        "retirada_date": order.retirada_date,
-        "dias_ate_retirada": days,
-        "multa_percentual": percent,
-        "multa_sugerida": _money(fine),
-        "voucher_sugerido": _money(max(paid - fine, Decimal("0"))),
-        "voucher_expira_em": default_expiry(today),
+        "paid": paid,
+        "total": total,
+        "days": days,
+        "percent": percent,
+        "fine": fine,
+        "voucher": max(paid - fine, Decimal("0")),
     }
+
+
+CREDIT_RULE_ERROR = (
+    "Apenas administradores podem alterar o valor do voucher ou dispensá-lo no "
+    "cancelamento. Sem administrador, vale o crédito da cláusula 3 do contrato."
+)
+
+
+def _same_cents(a, b):
+    return Decimal(a).quantize(CENTS) == Decimal(b).quantize(CENTS)
 
 
 def _check_phase(order, paid):
@@ -232,8 +260,21 @@ def cancel_order(order_id, data, user, today=None, issue_voucher=None):
         )
         available = paid_for_refund - estorno
 
+        # Antes de mexer na OS: a sugestão é a mesma que a prévia mostrou.
+        terms = clause3_terms(order, paid, today)
+        # O estorno sai do crédito, não da multa (a tela do administrador faz igual).
+        suggested_voucher = max(terms["voucher"] - estorno, Decimal("0"))
+
         generate_voucher = _parse_bool(data.get("generate_voucher"), True)
         voucher_amount = _parse_amount(data.get("voucher_amount"), "Valor do voucher")
+        if not requester_is_admin(user):
+            # Cláusula 3: o atendente não negocia o crédito; reenviar exatamente a
+            # sugestão da prévia é o que a tela dele faz, então isso passa.
+            changes_amount = voucher_amount is not None and not _same_cents(
+                voucher_amount, suggested_voucher
+            )
+            if changes_amount or not generate_voucher:
+                raise CancellationError(CREDIT_RULE_ERROR, status_code=403)
         if voucher_amount is not None and voucher_amount > available:
             raise CancellationError(
                 f"Valor do voucher (R$ {voucher_amount}) maior que o valor retido "
@@ -242,7 +283,7 @@ def cancel_order(order_id, data, user, today=None, issue_voucher=None):
         if not generate_voucher:
             voucher_amount = Decimal("0")
         elif voucher_amount is None:
-            voucher_amount = available
+            voucher_amount = suggested_voucher
 
         estorno_entry = None
         if estorno > 0:

@@ -126,10 +126,11 @@ class TestCancelGeneratesVoucher:
         assert order.multa_cancelamento == Decimal("50.00")
 
     def test_generate_voucher_false(
-        self, attendant_client, attendant_user, client_person, cancel_reason
+        self, admin_client, attendant_user, client_person, cancel_reason
     ):
+        # Dispensar o voucher é decisão do administrador (test_cancel_credit_rule.py).
         order = _order(client_person, attendant_user)
-        body = attendant_client.post(
+        body = admin_client.post(
             f"/api/v1/service-orders/{order.id}/cancel/",
             {"reason_id": cancel_reason.id, "generate_voucher": False},
             format="json",
