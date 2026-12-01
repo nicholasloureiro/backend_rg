@@ -71,6 +71,8 @@ class TestCreate:
             ({"kind": "ERRO", "relato": "x", "service_order_id": 999999}, "service_order_id"),
             ({"kind": "ERRO", "relato": "x", "client_id": 999999}, "client_id"),
             ({"kind": "ERRO", "relato": "x", "employee_id": 999999}, "employee_id"),
+            ({"kind": "ERRO", "relato": "x", "employee_id": True}, "employee_id"),
+            ({"kind": "ERRO", "relato": "x", "client_id": True}, "client_id"),
         ],
     )
     def test_validation_pt_br(self, attendant_client, payload, field):

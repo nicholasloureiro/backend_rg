@@ -194,6 +194,14 @@ class TestOrderSearch:
         assert body["count"] == 3 and body["total_pages"] == 2 and len(body["results"]) == 1
         assert attendant_client.get(f"{self.URL}?q=").json()["count"] == 0
 
+    @pytest.mark.parametrize("q", ["²", "#①", "³⁴", "１２"])
+    def test_non_ascii_digits_are_not_an_order_number(self, attendant_client, client_person, q):
+        # str.isdigit aceita sobrescritos e circulados, mas eles não são número de OS.
+        _os("PENDENTE", renter=client_person)
+        resp = attendant_client.get(self.URL, {"q": q})
+        assert resp.status_code == 200
+        assert resp.json()["count"] == 0
+
 
 @pytest.mark.django_db
 class TestV2PayloadAndHistory:

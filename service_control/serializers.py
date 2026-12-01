@@ -907,7 +907,7 @@ class EventStatusSerializer(serializers.Serializer):
         help_text="Número de ordens de serviço vinculadas"
     )
     status = serializers.CharField(
-        help_text="Status do evento: FINALIZADO, CANCELADO, POSSUI PENDÊNCIAS"
+        help_text="Status do evento: AGENDADO, FINALIZADO, POSSUI PENDÊNCIAS, N/A"
     )
     date_created = serializers.DateTimeField()
     date_updated = serializers.DateTimeField(allow_null=True)
@@ -951,7 +951,7 @@ class EventDetailSerializer(serializers.Serializer):
         help_text="Número de ordens de serviço vinculadas"
     )
     status = serializers.CharField(
-        help_text="Status do evento: AGENDADO, FINALIZADO, CANCELADO, POSSUI PENDÊNCIAS, N/A"
+        help_text="Status do evento: AGENDADO, FINALIZADO, POSSUI PENDÊNCIAS, N/A"
     )
     date_created = serializers.DateTimeField()
     date_updated = serializers.DateTimeField(

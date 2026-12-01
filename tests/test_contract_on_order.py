@@ -78,6 +78,23 @@ class TestContractOnOrder:
         v3 = _template(3, True)
         assert _detail(attendant_client, order)["contrato"]["id"] == v3.id
 
+    def test_attendant_echoes_fallback_version(self, attendant_client, order):
+        # O detalhe mostra a versão vigente como fallback; reenviá-la não é troca.
+        v1 = _template(1, True)
+        contrato = _detail(attendant_client, order)["contrato"]
+        resp = _put(attendant_client, order, {"contract_template_id": contrato["id"]})
+        assert resp.status_code == 200
+        order.refresh_from_db()
+        assert order.contract_template_id == v1.id
+
+    def test_echo_on_draft_does_not_record(self, attendant_client, order):
+        v1 = _template(1, True)
+        resp = _put(attendant_client, order, {"contract_template_id": v1.id}, draft=True)
+        assert resp.status_code == 200
+        assert not resp.json().get("warnings")
+        order.refresh_from_db()
+        assert order.contract_template_id is None
+
     def test_admin_moves_order_to_another_version(
         self, api_client, admin_user, attendant_user, order
     ):

@@ -161,6 +161,12 @@ def apply_contract_template(order, os_data, user):
         return
     if order.contract_template_id is not None and str(raw) == str(order.contract_template_id):
         return
+    if order.contract_template_id is None:
+        # O detalhe mostra a vigente como fallback; ecoar esse id de volta não é troca.
+        # Fica sem efeito: o estrito atribui a vigente sozinho e o rascunho não grava.
+        current = ContractTemplate.objects.filter(is_current=True).first()
+        if current is not None and str(raw) == str(current.id):
+            return
     if not requester_is_admin(user):
         raise OrderUpdateError(
             "Apenas administradores podem trocar a versão do contrato da OS.",

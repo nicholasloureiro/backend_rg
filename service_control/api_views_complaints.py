@@ -57,6 +57,9 @@ def serialize_complaint(c):
 
 
 def _parse_int(value, default):
+    # int(True) == 1: booleano JSON viraria a pessoa de id 1.
+    if isinstance(value, bool):
+        return default
     try:
         return int(value)
     except (TypeError, ValueError):

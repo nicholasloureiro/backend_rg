@@ -102,8 +102,10 @@ class ServiceOrderSearchAPIView(APIView):
         exact_id = None
         if digits and len(digits) >= MIN_CPF_DIGITS:
             condition |= models.Q(renter__cpf__icontains=digits)
-        if q.lstrip("#").isdigit() and len(digits) <= MAX_ID_DIGITS:
-            exact_id = int(digits)
+        # str.isdigit aceita "²" e "①", que int() recusa: número de OS é só ASCII.
+        id_text = q.lstrip("#")
+        if id_text.isascii() and id_text.isdigit() and len(id_text) <= MAX_ID_DIGITS:
+            exact_id = int(id_text)
             condition |= models.Q(id=exact_id)
 
         orders = (
