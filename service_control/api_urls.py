@@ -56,6 +56,7 @@ from .api_views_reasons import (
     ReasonListCreateAPIView,
     ReasonSummaryAPIView,
 )
+from .api_views_search import EventSearchAPIView, ServiceOrderSearchAPIView
 from .api_views_vouchers import (
     ClientVouchersAPIView,
     VoucherDetailAPIView,
@@ -175,6 +176,16 @@ urlpatterns = [
         "service-orders/reasons/<int:reason_id>/",
         ReasonDetailAPIView.as_view(),
         name="api_reason_detail",
+    ),
+    path(
+        "service-orders/search/",
+        ServiceOrderSearchAPIView.as_view(),
+        name="api_service_order_search",
+    ),
+    path(
+        "events/search/",
+        EventSearchAPIView.as_view(),
+        name="api_event_search",
     ),
     path(
         "service-orders/origins/",

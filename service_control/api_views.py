@@ -49,6 +49,8 @@ from .phases import (
     IN_PROGRESS_PHASES,
     ORDER_TAB_PHASES,
     SOLD_PHASES,
+    annotate_event_counts,
+    event_finalized_q,
     event_status,
     is_late,
     late_due,
@@ -3638,6 +3640,9 @@ class ServiceOrderListByPhaseV2APIView(APIView):
                     "renter_role": order.renter_role,
                     "employee_name": order.employee.name if order.employee else "",
                     "order_date": order.order_date,
+                    # Dia do atendimento (o que a aba mostra) e o carimbo de criação.
+                    "data_atendimento": order.order_date,
+                    "date_created": order.date_created,
                     "prova_date": order.prova_date,
                     "retirada_date": order.retirada_date,
                     "devolucao_date": order.devolucao_date,
@@ -4557,14 +4562,18 @@ class ServiceOrderListByClientAPIView(APIView):
     def get(self, request, renter_id):
         """Listar ordens de serviço por cliente com dados completos"""
         try:
-            # Verificar se o cliente existe
+            # Qualquer pessoa pode ter alugado (funcionário também é cliente às vezes);
+            # 404 só quando a pessoa não existe.
             try:
-                client = Person.objects.get(id=renter_id, person_type__type="CLIENTE")
+                client = Person.objects.get(id=renter_id)
             except Person.DoesNotExist:
                 return Response(
                     {"error": "Cliente não encontrado"},
                     status=status.HTTP_404_NOT_FOUND,
                 )
+
+            # summary=true: só o cabeçalho de cada OS, sem itens (lista de histórico).
+            summary_only = request.GET.get("summary", "").lower() in ("true", "1", "sim")
 
             # Buscar todas as OS do cliente (exceto virtuais)
             orders = (
@@ -4577,9 +4586,25 @@ class ServiceOrderListByClientAPIView(APIView):
                     "service_order_phase",
                     "event",
                 )
-                .prefetch_related("items__temporary_product", "items__product")
-                .order_by("-order_date")
+                .order_by("-order_date", "-id")
             )
+            if not summary_only:
+                orders = orders.prefetch_related("items__temporary_product", "items__product")
+
+            # Paginação opcional: sem page/page_size a resposta continua sendo a lista.
+            paginated = "page" in request.GET or "page_size" in request.GET
+            if paginated:
+                try:
+                    page = max(int(request.GET.get("page", 1)), 1)
+                except (TypeError, ValueError):
+                    page = 1
+                try:
+                    page_size = min(max(int(request.GET.get("page_size", 20)), 1), 100)
+                except (TypeError, ValueError):
+                    page_size = 20
+                total = orders.count()
+                start = (page - 1) * page_size
+                orders = orders[start:start + page_size]
 
             data = []
             for order in orders:
@@ -4618,6 +4643,9 @@ class ServiceOrderListByClientAPIView(APIView):
                     ),
                     "event_name": order.event.name if order.event else None,
                 }
+                if summary_only:
+                    data.append(order_data)
+                    continue
 
                 itens, acessorios = serialize_order_items(order)
 
@@ -4655,6 +4683,14 @@ class ServiceOrderListByClientAPIView(APIView):
 
                 data.append(order_data)
 
+            if paginated:
+                return Response({
+                    "count": total,
+                    "page": page,
+                    "page_size": page_size,
+                    "total_pages": (total + page_size - 1) // page_size,
+                    "results": data,
+                })
             return Response(data)
 
         except Exception as e:
@@ -5344,24 +5380,45 @@ class EventLinkServiceOrderAPIView(APIView):
         },
     )
     def post(self, request):
-        """Vincular ordem de serviço a um evento"""
+        """Vincular (ou, com event_id null, desvincular) uma OS a um evento"""
         try:
             serializer = EventLinkServiceOrderSerializer(data=request.data)
             if not serializer.is_valid():
                 return _invalid_payload(serializer.errors)
 
             service_order_id = serializer.validated_data["service_order_id"]
-            event_id = serializer.validated_data["event_id"]
+            event_id = serializer.validated_data.get("event_id")
 
-            # Verificar se a ordem de serviço existe
             service_order = get_object_or_404(ServiceOrder, id=service_order_id)
 
-            # Verificar se o evento existe
-            event = get_object_or_404(Event, id=event_id)
+            if event_id is None:
+                service_order.event = None
+                service_order.save(update_fields=["event"])
+                return Response(
+                    {
+                        "success": True,
+                        "message": f"OS {service_order_id} desvinculada do evento",
+                        "service_order_id": service_order_id,
+                        "event_id": None,
+                        "warning": None,
+                    }
+                )
 
-            # Vincular a ordem de serviço ao evento
+            event = get_object_or_404(Event, id=event_id)
             service_order.event = event
-            service_order.save()
+            service_order.save(update_fields=["event"])
+
+            # Vincular a evento passado é permitido (corrigir histórico), mas quase
+            # sempre é engano na escolha: avisa sem bloquear.
+            warning = None
+            event_day = event.event_date
+            if event_day and hasattr(event_day, "date"):
+                event_day = event_day.date()
+            if event_day and event_day < date.today():
+                warning = (
+                    f"O evento '{event.name}' já passou ({event_day.strftime('%d/%m/%Y')}). "
+                    "Confira se é o evento certo."
+                )
 
             return Response(
                 {
@@ -5369,6 +5426,7 @@ class EventLinkServiceOrderAPIView(APIView):
                     "message": f"OS {service_order_id} vinculada ao evento '{event.name}' com sucesso",
                     "service_order_id": service_order_id,
                     "event_id": event_id,
+                    "warning": warning,
                 }
             )
 
@@ -5422,6 +5480,16 @@ class EventListWithStatusAPIView(APIView):
                 description="Pesquisa livre (ILIKE) em nome do evento ou descrição",
                 required=False,
             ),
+            OpenApiParameter(
+                name="include_finalized",
+                type=OpenApiTypes.BOOL,
+                location=OpenApiParameter.QUERY,
+                description=(
+                    "Inclui eventos FINALIZADO (padrão false). Aplicado antes da paginação; "
+                    "ordem: não finalizados primeiro, depois data do evento (sem data no fim)."
+                ),
+                required=False,
+            ),
         ],
         responses={200: EventListWithStatusSerializer},
     )
@@ -5448,7 +5516,7 @@ class EventListWithStatusAPIView(APIView):
                 page_size = 50
 
             # Buscar todos os eventos
-            events = Event.objects.all().order_by("-date_created", "-id")
+            events = Event.objects.all()
 
             # Aplicar filtros opcionais
             start_date = request.GET.get("start_date")
@@ -5472,27 +5540,31 @@ class EventListWithStatusAPIView(APIView):
                     models.Q(name__icontains=search) | models.Q(description__icontains=search)
                 )
 
-            # Paginação no banco; as contagens por status vêm junto, em uma query
+            # Contagens anotadas na mesma query; o filtro de finalizados entra ANTES
+            # da paginação, senão as páginas viriam com buracos e o count mentiria.
+            events = annotate_event_counts(events).annotate(
+                is_finalized=models.Case(
+                    models.When(event_finalized_q(today), then=models.Value(1)),
+                    default=models.Value(0),
+                    output_field=models.IntegerField(),
+                )
+            )
+            include_finalized = request.GET.get("include_finalized", "").lower() in (
+                "true", "1", "sim",
+            )
+            if not include_finalized:
+                events = events.filter(is_finalized=0)
+            # Não finalizados primeiro; dentro de cada grupo, por data (sem data no fim).
+            events = events.order_by(
+                "is_finalized", models.F("event_date").asc(nulls_last=True), "id"
+            )
+
             total_events = events.count()
             total_pages = (total_events + page_size - 1) // page_size if page_size > 0 else 1
 
             start_idx = (page - 1) * page_size
             end_idx = start_idx + page_size
-            page_events = events.annotate(
-                orders_total=models.Count("service_orders"),
-                orders_finished=models.Count(
-                    "service_orders",
-                    filter=models.Q(
-                        service_orders__service_order_phase__name__in=EVENT_FINISHED_PHASES
-                    ),
-                ),
-                orders_in_progress=models.Count(
-                    "service_orders",
-                    filter=models.Q(
-                        service_orders__service_order_phase__name__in=IN_PROGRESS_PHASES
-                    ),
-                ),
-            )[start_idx:end_idx]
+            page_events = events[start_idx:end_idx]
 
             paginated_events = [
                 {

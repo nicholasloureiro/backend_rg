@@ -589,17 +589,19 @@ class TestEventStatusCharacterization:
         _order(client_person, attendant_user, "RECUSADA", event=made["so_recusada"])
         return made
 
+    # Regra nova: evento passado sem OS em andamento é FINALIZADO (CANCELADO saiu).
     GOLDEN = {
         "sem_data": "N/A",
         "hoje": "AGENDADO",
-        "passado_vazio": "CANCELADO",
+        "passado_vazio": "FINALIZADO",
         "finalizado": "FINALIZADO",
         "pendencias": "POSSUI PENDÊNCIAS",
-        "so_recusada": "CANCELADO",
+        "so_recusada": "FINALIZADO",
     }
 
     def test_list_with_status(self, admin_client, events):
-        resp = admin_client.get("/api/v1/events/list-with-status/")
+        # A listagem esconde finalizados por padrão.
+        resp = admin_client.get("/api/v1/events/list-with-status/?include_finalized=true")
         assert resp.status_code == 200, resp.data
         by_id = {e["id"]: e["status"] for e in resp.data["events"]}
         assert {k: by_id[ev.id] for k, ev in events.items()} == self.GOLDEN

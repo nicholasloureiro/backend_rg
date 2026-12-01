@@ -891,7 +891,9 @@ class EventLinkServiceOrderSerializer(PtBrErrorsMixin, serializers.Serializer):
     """Serializer para vincular ordem de serviço a um evento"""
 
     service_order_id = serializers.IntegerField(help_text="ID da ordem de serviço")
-    event_id = serializers.IntegerField(help_text="ID do evento")
+    event_id = serializers.IntegerField(
+        allow_null=True, help_text="ID do evento; null desvincula a OS do evento"
+    )
 
 
 class EventStatusSerializer(serializers.Serializer):

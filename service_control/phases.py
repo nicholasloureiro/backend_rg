@@ -152,7 +152,10 @@ def event_status(event_date, total, finished, in_progress, today):
     """Status de um evento a partir da data e das contagens de OS vinculadas.
 
     Recebe contagens (e não um queryset) para servir tanto à listagem, que as
-    anota em uma query, quanto ao detalhe.
+    anota em uma query, quanto ao detalhe. Evento passado sem OS em andamento é
+    FINALIZADO, tenha ou não OS: "CANCELADO" escondia eventos que aconteceram
+    (só com recusadas, ou sem OS) e não é uma decisão que a loja registra.
+    `total` e `finished` ficam na assinatura para os chamadores existentes.
     """
     if not event_date:
         return "N/A"
@@ -164,14 +167,29 @@ def event_status(event_date, total, finished, in_progress, today):
     if event_date >= today:
         return "AGENDADO"
 
-    if total == 0:
-        return "CANCELADO"
-
-    if finished == total:
-        return "FINALIZADO"
-
     if in_progress > 0:
         return "POSSUI PENDÊNCIAS"
 
-    # Evento passou e tem OS, mas nem todas finalizadas e nenhuma em andamento.
-    return "CANCELADO"
+    return "FINALIZADO"
+
+
+def event_finalized_q(today, in_progress_field="orders_in_progress"):
+    """Filtro do status FINALIZADO sobre eventos anotados com a contagem em andamento."""
+    return models.Q(event_date__lt=today) & models.Q(**{in_progress_field: 0})
+
+
+def annotate_event_counts(events):
+    """Contagens que event_status usa, numa query só."""
+    return events.annotate(
+        orders_total=models.Count("service_orders", distinct=True),
+        orders_finished=models.Count(
+            "service_orders",
+            filter=models.Q(service_orders__service_order_phase__name__in=EVENT_FINISHED_PHASES),
+            distinct=True,
+        ),
+        orders_in_progress=models.Count(
+            "service_orders",
+            filter=models.Q(service_orders__service_order_phase__name__in=IN_PROGRESS_PHASES),
+            distinct=True,
+        ),
+    )

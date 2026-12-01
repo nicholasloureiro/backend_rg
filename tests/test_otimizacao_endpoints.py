@@ -341,7 +341,8 @@ class TestPlanilhaPreservaValores:
 
 @pytest.mark.django_db
 class TestEventos:
-    URL = "/api/v1/events/list-with-status/?page=1&page_size=50"
+    # include_finalized: estes cenários são quase todos de eventos já finalizados.
+    URL = "/api/v1/events/list-with-status/?page=1&page_size=50&include_finalized=true"
 
     def _status(self, client):
         _, resp = queries_de(client, self.URL)
@@ -363,10 +364,10 @@ class TestEventos:
         assert self._status(admin_client) == {
             "sem_data": ("N/A", 0),
             "futuro": ("AGENDADO", 1),
-            "passado_vazio": ("CANCELADO", 0),
+            "passado_vazio": ("FINALIZADO", 0),
             "todas_finalizadas": ("FINALIZADO", 2),
             "pendencia": ("POSSUI PENDÊNCIAS", 2),
-            "so_recusadas": ("CANCELADO", 1),
+            "so_recusadas": ("FINALIZADO", 1),
         }
 
     def test_queries_constantes_e_paginacao(self, admin_client, admin_user, fases):
@@ -378,7 +379,10 @@ class TestEventos:
         muitas, _ = queries_de(admin_client, self.URL)
         assert muitas == poucas <= 3
 
-        _, pag = queries_de(admin_client, "/api/v1/events/list-with-status/?page=2&page_size=10")
+        _, pag = queries_de(
+            admin_client,
+            "/api/v1/events/list-with-status/?page=2&page_size=10&include_finalized=true",
+        )
         assert pag.data["count"] == 23
         assert pag.data["total_pages"] == 3
         assert len(pag.data["events"]) == 10

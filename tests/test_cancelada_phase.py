@@ -113,7 +113,9 @@ class TestCanceladaEvents:
             total_value=Decimal("300"),
             event=event,
         )
-        listing = admin_client.get("/api/v1/events/list-with-status/").json()
+        listing = admin_client.get(
+            "/api/v1/events/list-with-status/?include_finalized=true"
+        ).json()
         row = next(e for e in listing["events"] if e["id"] == event.id)
         assert row["status"] == "FINALIZADO"
         detail = admin_client.get(f"/api/v1/events/{event.id}/detail/").json()
