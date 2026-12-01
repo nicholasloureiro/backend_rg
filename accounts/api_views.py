@@ -6,7 +6,7 @@ from django.contrib.auth import authenticate
 from django.contrib.auth.models import User
 from django.core.paginator import Paginator, EmptyPage
 from django.shortcuts import get_object_or_404
-from django.db import models
+from django.db import models, transaction
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiExample, OpenApiParameter, extend_schema
 from rest_framework import status
@@ -17,12 +17,14 @@ from rest_framework_simplejwt.tokens import RefreshToken
 from rest_framework_simplejwt.views import TokenRefreshView
 
 from .models import City, Person, PersonsAdresses, PersonsContacts, PersonType
+from .client_identity import cpf_owner, cpf_taken_response, is_client
 from .utils import format_cpf, is_placeholder_cpf, normalize_cpf, validate_cpf
 from .serializers import (
     ClientListSerializer,
     ClientRegisterSerializer,
     ClientSearchSerializer,
     ClientSerializer,
+    ClientUpdateSerializer,
     EmployeeRegisterSerializer,
     EmployeeToggleStatusSerializer,
     EmployeeUpdateSerializer,
@@ -838,23 +840,21 @@ class ClientRegisterAPIView(APIView):
                     status=status.HTTP_400_BAD_REQUEST,
                 )
 
-            # Verificar se cliente já existe
-            client_type, _ = PersonType.objects.get_or_create(type="CLIENTE")
-            person, created = Person.objects.get_or_create(
-                cpf=cpf,
-                defaults={
-                    "name": nome.upper(),
-                    "person_type": client_type,
-                    "created_by": request.user,
-                },
-            )
+            # Cadastrar nunca atualiza: um CPF que já existe é de outra pessoa
+            # (ou do mesmo cliente, que se edita pelo id). Antes, este caminho
+            # renomeava o dono do CPF, fosse cliente, colega ou administrador.
+            owner = cpf_owner(cpf)
+            if owner:
+                return cpf_taken_response(owner)
 
-            if not created:
-                # Cliente já existe, atualizar nome se fornecido
-                if nome and nome.upper() != person.name:
-                    person.name = nome.upper()
-                    person.updated_by = request.user
-                    person.save()
+            client_type, _ = PersonType.objects.get_or_create(type="CLIENTE")
+            person = Person.objects.create(
+                cpf=cpf,
+                name=nome.upper(),
+                person_type=client_type,
+                created_by=request.user,
+            )
+            created = True
 
             # Criar novo contato (emails e telefones podem ser compartilhados)
             if email or telefone:
@@ -1587,12 +1587,18 @@ class ClientUpdateCPFAPIView(APIView):
                     status=status.HTTP_403_FORBIDDEN,
                 )
 
-            try:
-                person = Person.objects.get(id=person_id, person_type__type="CLIENTE")
-            except Person.DoesNotExist:
+            person = (
+                Person.objects.select_related("person_type").filter(id=person_id).first()
+            )
+            if person is None:
                 return Response(
                     {"error": "Cliente não encontrado."},
                     status=status.HTTP_404_NOT_FOUND,
+                )
+            if not is_client(person):
+                return Response(
+                    {"error": EMPLOYEE_NOT_EDITABLE_HERE},
+                    status=status.HTTP_403_FORBIDDEN,
                 )
 
             new_cpf = normalize_cpf(request.data.get("cpf"))
@@ -1602,13 +1608,9 @@ class ClientUpdateCPFAPIView(APIView):
                     status=status.HTTP_400_BAD_REQUEST,
                 )
 
-            # Verificar unicidade
-            existing = Person.objects.filter(cpf=new_cpf).exclude(id=person_id).first()
+            existing = cpf_owner(new_cpf, exclude=person)
             if existing:
-                return Response(
-                    {"error": f"CPF já está cadastrado para outro cliente: {existing.name}"},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
+                return cpf_taken_response(existing)
 
             person.cpf = new_cpf
             person.updated_by = request.user
@@ -1627,3 +1629,151 @@ class ClientUpdateCPFAPIView(APIView):
                 {"error": f"Erro ao atualizar CPF: {str(e)}"},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
+
+
+EMPLOYEE_NOT_EDITABLE_HERE = (
+    "Funcionários não são editados na tela de clientes. Use a tela Funcionários."
+)
+CPF_CHANGE_ELSEWHERE = (
+    "O CPF não é trocado nesta edição. Use a opção Editar CPF (administrador)."
+)
+
+
+def _text(value):
+    return (value or "").strip() if isinstance(value, str) else ""
+
+
+@extend_schema(
+    tags=["accounts"],
+    summary="Editar cliente",
+    description=(
+        "Edita nome, telefone, e-mail e endereço de um cliente pelo id. Campo ausente "
+        "fica como está. O CPF não muda aqui (use update-cpf): o do próprio cliente, "
+        "vazio ou o identificador de criança são aceitos e ignorados; o CPF de outra "
+        "pessoa dá 409 cpf_ja_cadastrado; outro CPF dá 400 cpf_alterado. Funcionário: 403."
+    ),
+    request=ClientUpdateSerializer,
+)
+class ClientUpdateAPIView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def put(self, request, person_id):
+        person = get_object_or_404(
+            Person.objects.select_related("person_type"), id=person_id
+        )
+        if not is_client(person):
+            return Response(
+                {"error": EMPLOYEE_NOT_EDITABLE_HERE}, status=status.HTTP_403_FORBIDDEN
+            )
+
+        serializer = ClientUpdateSerializer(data=request.data)
+        if not serializer.is_valid():
+            return Response(
+                {"error": "Dados inválidos", "details": serializer.errors},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        data = serializer.validated_data
+
+        cpf_raw = data.get("cpf")
+        if cpf_raw and not is_placeholder_cpf(cpf_raw):
+            cpf = normalize_cpf(cpf_raw)
+            if cpf and cpf != normalize_cpf(person.cpf):
+                owner = cpf_owner(cpf, exclude=person) if validate_cpf(cpf) else None
+                if owner:
+                    return cpf_taken_response(owner)
+                return Response(
+                    {"error": CPF_CHANGE_ELSEWHERE, "code": "cpf_alterado"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+        contact = _latest_dated_or_highest_id(person.contacts.all())
+        address = _latest_dated_or_highest_id(
+            person.personsadresses_set.select_related("city")
+        )
+
+        address_keys = ("cep", "rua", "numero", "bairro", "cidade", "complemento")
+        new_address = None
+        if any(key in data for key in address_keys):
+            current = {
+                "cep": address.cep if address else "",
+                "rua": address.street if address else "",
+                "numero": address.number if address else "",
+                "bairro": address.neighborhood if address else "",
+                "cidade": address.city.name if address and address.city else "",
+                "complemento": address.complemento if address else "",
+            }
+            current = {key: value or "" for key, value in current.items()}
+            merged = {
+                key: _text(data[key]) if key in data else current[key] for key in address_keys
+            }
+            # A cidade vem digitada em qualquer caixa; a gravada é maiúscula.
+            if merged["cidade"].upper() == current["cidade"].upper():
+                merged["cidade"] = current["cidade"]
+            if merged != current and any(merged.values()):
+                if not merged["cidade"]:
+                    return Response(
+                        {"error": "Informe a cidade do endereço."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                new_address = merged
+
+        with transaction.atomic():
+            nome = _text(data.get("nome"))
+            if nome and nome.upper() != person.name:
+                person.name = nome.upper()
+                person.updated_by = request.user
+                person.save()
+
+            # Uma linha de contato guarda telefone e e-mail juntos e a tela mostra
+            # a mais recente: a nova linha leva o que não foi editado, senão
+            # trocar o telefone apagaria o e-mail mostrado.
+            if "telefone" in data or "email" in data:
+                phone = (
+                    _text(data.get("telefone"))
+                    if "telefone" in data
+                    else (contact.phone if contact else "")
+                ) or None
+                email = (
+                    _text(data.get("email")) if "email" in data else (contact.email if contact else "")
+                ) or None
+                current_pair = (
+                    (contact.phone or None, contact.email or None) if contact else (None, None)
+                )
+                if (phone, email) != current_pair and (phone or email):
+                    PersonsContacts.objects.create(
+                        person=person, phone=phone, email=email, created_by=request.user
+                    )
+
+            if new_address:
+                city = City.objects.filter(name__iexact=new_address["cidade"]).first()
+                if city is None:
+                    city = City.objects.create(
+                        name=new_address["cidade"].upper(),
+                        uf="SP",
+                        code="0000",
+                        created_by=request.user,
+                    )
+                PersonsAdresses.objects.create(
+                    person=person,
+                    street=new_address["rua"],
+                    number=new_address["numero"],
+                    cep=new_address["cep"],
+                    neighborhood=new_address["bairro"],
+                    complemento=new_address["complemento"],
+                    city=city,
+                    created_by=request.user,
+                )
+
+        person = Person.objects.prefetch_related(
+            "contacts", "personsadresses_set__city"
+        ).get(id=person.id)
+        return Response(
+            {
+                "success": True,
+                "message": "Cliente atualizado com sucesso",
+                "client": _client_summary(person),
+            }
+        )
+
+    def patch(self, request, person_id):
+        return self.put(request, person_id)

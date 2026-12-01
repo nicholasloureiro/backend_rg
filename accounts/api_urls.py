@@ -11,6 +11,7 @@ from .api_views import (
     ClientListAPIView,
     ClientRegisterAPIView,
     ClientSearchAPIView,
+    ClientUpdateAPIView,
     ClientUpdateCPFAPIView,
     ClientValidateCPFAPIView,
     EmployeeListAPIView,
@@ -76,6 +77,11 @@ urlpatterns = [
         "clients/<int:person_id>/delete/",
         ClientDeleteAPIView.as_view(),
         name="api_client_delete",
+    ),
+    path(
+        "clients/<int:person_id>/update/",
+        ClientUpdateAPIView.as_view(),
+        name="api_client_update",
     ),
     path(
         "clients/<int:person_id>/update-cpf/",

@@ -80,8 +80,15 @@ The draft keeps answering 200 and returns the same text as a `cpf_ja_cadastrado`
 
 **3. The explicit choice links, it does not edit.** `usar_cliente_existente: true` (OS update: inside `cliente` or at the top level; pre-triage and create: top level), or the chosen id equal to the owner's id (`cliente.id` on the OS update, `cliente_id` on pre-triage/create), links the order to the existing person. Their name and CPF stay as they are. A typed phone, e-mail or address is added only when that person has none of that kind, and never to an employee. An id of someone else is not a choice.
 
+**4. The Clientes screen registers or edits; it never does both.**
+- `POST clients/register/` only creates. A CPF that already exists → the same 409 body. It no longer updates anybody.
+- `PUT|PATCH clients/<id>/update/` (new) edits a client by id: name, phone, e-mail, address; an absent field stays as it is. Editing only the phone keeps the e-mail shown (the new contact row carries the untouched value). The CPF is not changed here: the client's own CPF (any format), an empty value or the infant identifier are accepted and ignored; someone else's CPF → 409 `cpf_ja_cadastrado`; any other CPF → 400 `cpf_alterado`, pointing to Editar CPF.
+- `PUT clients/<id>/update-cpf/` (admin) is the only way to change a client's CPF. Someone else's CPF → 409 with the same body (it was a 400 with free text).
+- Employees are never edited through client endpoints: `update/` and `update-cpf/` answer 403 for any non-`CLIENTE` person.
+
 ### Consequences
 
 - The attendant sees whose CPF it is and decides: use that client, or fix the CPF.
 - Nobody's identity changes as a side effect of filling in an order.
-- The frontend must handle 409 `cpf_ja_cadastrado` on the strict save, pre-triage and create, and resend with `usar_cliente_existente: true` when the attendant picks the existing client.
+- The frontend must handle 409 `cpf_ja_cadastrado` on the strict save, pre-triage, create and Clientes register, and resend with `usar_cliente_existente: true` when the attendant picks the existing client (orders only; the Clientes screen opens the existing client instead).
+- Editing a client stops creating a duplicate person when the CPF field changes.
