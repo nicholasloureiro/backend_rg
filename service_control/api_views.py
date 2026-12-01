@@ -21,6 +21,7 @@ from accounts.client_identity import (
 )
 
 from .api_views_contracts import contract_payload
+from .client_link import link_order_to_existing
 from .cancellation import (
     CANCELLED_MONEY_ERROR,
     CancellationError,
@@ -682,8 +683,12 @@ class ServiceOrderCreateAPIView(APIView):
     
     **CPF do cliente é obrigatório** neste momento (diferente da triagem onde é opcional).
     
-    Se o cliente foi criado na triagem sem CPF e o CPF informado pertencer a um cliente já existente,
-    os dados (contatos e endereços) serão transferidos para o cliente existente e a pessoa temporária será removida.""",
+    CPF de outra pessoa → 409 `{error, code: "cpf_ja_cadastrado", person: {id, name}}`, sem gravar
+    nada, a não ser que o payload traga `usar_cliente_existente: true` (em `cliente` ou na raiz) ou
+    `cliente.id` igual ao do dono. Com a escolha, a OS passa a ser do dono do CPF, cujo nome e CPF
+    não mudam; telefone, e-mail e endereço digitados (ou da pessoa temporária da triagem) só
+    preenchem um tipo de dado que ele não tem. A pessoa temporária só é apagada quando nada mais
+    aponta para ela. No rascunho (?draft=true) o conflito vira aviso `cpf_ja_cadastrado`.""",
     request=FrontendServiceOrderUpdateSerializer,
     responses={
         200: {
@@ -697,6 +702,7 @@ class ServiceOrderCreateAPIView(APIView):
         },
         400: {"description": "CPF do cliente é obrigatório e deve conter 11 dígitos"},
         404: {"description": "Ordem de serviço não encontrada"},
+        409: {"description": "CPF já cadastrado para outra pessoa (cpf_ja_cadastrado)"},
         500: {"description": "Erro interno do servidor"},
     },
 )
@@ -871,65 +877,19 @@ class ServiceOrderUpdateAPIView(APIView):
                     current_renter is not None and not is_client(current_renter)
                 )
 
-                if outro_dono and not pessoa_temporaria:
+                if outro_dono:
+                    # Escolha explícita: a OS passa a ser do dono do CPF. Um
+                    # temporário da triagem só preenche o que falta nele.
                     person = outro_dono
-                    service_order.renter = person
+                    link_order_to_existing(service_order, outro_dono, request.user)
                 elif pessoa_temporaria:
-                    # Cliente atual foi criado na triagem sem CPF
-                    if existing_person_with_cpf:
-                        with transaction.atomic():
-                            # CPF pertence a cliente já existente - transferir dados e vincular
-                            # Transferir contatos da pessoa temporária para a pessoa existente
-                            for contact in current_renter.contacts.all():
-                                # Verificar se já existe contato igual na pessoa destino
-                                existing = PersonsContacts.objects.filter(
-                                    person=existing_person_with_cpf,
-                                    email=contact.email,
-                                    phone=contact.phone,
-                                ).exists()
-                                if not existing:
-                                    contact.person = existing_person_with_cpf
-                                    contact.save()
-
-                            # Transferir endereços da pessoa temporária para a pessoa existente
-                            for address in current_renter.personsadresses_set.all():
-                                # Verificar se já existe endereço igual na pessoa destino
-                                existing = PersonsAdresses.objects.filter(
-                                    person=existing_person_with_cpf,
-                                    street=address.street,
-                                    number=address.number,
-                                    cep=address.cep,
-                                    neighborhood=address.neighborhood,
-                                    complemento=address.complemento,
-                                    city=address.city,
-                                ).exists()
-                                if not existing:
-                                    address.person = existing_person_with_cpf
-                                    address.save()
-
-                            # Atualizar renter da OS para a pessoa existente
-                            person = existing_person_with_cpf
-                            service_order.renter = person
-
-                            # Verificar se pessoa temporária não está vinculada a outras OS (com lock)
-                            other_os_count = (
-                                ServiceOrder.objects.select_for_update()
-                                .filter(renter=current_renter)
-                                .exclude(id=service_order.id)
-                                .count()
-                            )
-
-                            # Se pessoa temporária não tem outras OS, pode ser removida
-                            if other_os_count == 0:
-                                current_renter.delete()
-                    else:
-                        # CPF não existe - atualizar pessoa temporária com o CPF
-                        current_renter.cpf = cpf_limpo
-                        current_renter.is_infant = is_infant
-                        if cliente_data.get("nome"):
-                            current_renter.name = cliente_data["nome"].upper()
-                        current_renter.save()
-                        person = current_renter
+                    # Cliente criado na triagem sem CPF, e o CPF é novo: passa a ser dele
+                    current_renter.cpf = cpf_limpo
+                    current_renter.is_infant = is_infant
+                    if cliente_data.get("nome"):
+                        current_renter.name = cliente_data["nome"].upper()
+                    current_renter.save()
+                    person = current_renter
                 else:
                     # Fluxo normal: cliente já tem CPF ou é infant
                     if existing_person_with_cpf:
@@ -1258,7 +1218,7 @@ class ServiceOrderUpdateAPIView(APIView):
                     warnings.append(cpf_taken_warning(dono))
 
                 if escolheu_dono:
-                    service_order.renter = dono
+                    link_order_to_existing(service_order, dono, request.user)
                     renter = dono
                 # Nome, telefone e endereço digitados ao lado do CPF de outra
                 # pessoa são dela, não do cadastro atual: até o atendente decidir,
