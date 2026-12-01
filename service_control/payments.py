@@ -257,6 +257,19 @@ def legacy_paid_entry(order):
     return entry
 
 
+def ledger_for_new_entries(order):
+    """Livro onde um lançamento novo vai ser acrescentado.
+
+    OS antiga sem livro ganha antes o lançamento do valor já pago: com o primeiro
+    item no livro, Financeiro e edição passam a ler só o livro, e os 200 pagos
+    antes dele sumiriam do caixa e do valor pago.
+    """
+    if not has_ledger(order):
+        paid = Decimal(str(order.advance_payment or 0))
+        return [legacy_paid_entry(order)] if paid > 0 else []
+    return list(order.payment_details)
+
+
 def sinal_total(payment_details):
     """Soma dos lançamentos de tipo sinal."""
     total = Decimal("0")

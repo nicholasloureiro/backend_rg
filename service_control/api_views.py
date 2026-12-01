@@ -29,6 +29,7 @@ from .payments import (
     entry_local_date_time,
     is_readable_payment_date,
     iter_transactions,
+    ledger_for_new_entries,
     move_sinal_entries_to_date,
     net_paid,
     normalize_payment_method,
@@ -1905,9 +1906,10 @@ class ServiceOrderMarkRetrievedAPIView(APIView):
                             {"error": voucher_error}, status=status.HTTP_400_BAD_REQUEST
                         )
 
+                # Antes de somar: o lançamento legado leva o valor pago até aqui.
+                current_details = ledger_for_new_entries(service_order)
                 service_order.advance_payment = (service_order.advance_payment or Decimal("0")) + total_paid
 
-                current_details = service_order.payment_details or []
                 new_entries = [
                     build_payment_entry(
                         float(item["amount"]),
@@ -4167,7 +4169,7 @@ class ServiceOrderRefundAPIView(APIView):
                 motivo=motivo,
                 parcelas=parcelas,
             )
-            service_order.payment_details = (service_order.payment_details or []) + [entry]
+            service_order.payment_details = ledger_for_new_entries(service_order) + [entry]
             service_order.payment_method = append_methods(
                 service_order.payment_method, [entry]
             )
@@ -4279,8 +4281,8 @@ class ServiceOrderAddPaymentAPIView(APIView):
                     )
                     _redeem_voucher_entries(service_order, new_entries, request.user)
                     service_order.payment_details = (
-                        service_order.payment_details or []
-                    ) + new_entries
+                        ledger_for_new_entries(service_order) + new_entries
+                    )
                     service_order.advance_payment = (
                         service_order.advance_payment or Decimal("0")
                     ) + total_added
