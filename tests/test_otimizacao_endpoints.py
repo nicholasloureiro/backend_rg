@@ -272,11 +272,12 @@ class TestFinanceiroPreservaValores:
 
     def test_total_transacoes_e_metodos(self, admin_client, carteira):
         n, resp = queries_de(admin_client, self.URL)
-        assert resp.data["total_amount"] == Decimal("680")
-        assert resp.data["total_transactions"] == 9
+        # O saldo da OS legada finalizada (70) não é dinheiro recebido: fica fora.
+        assert resp.data["total_amount"] == Decimal("610")
+        assert resp.data["total_transactions"] == 8
         # Chaves canônicas: "PIX" gravado e "pix" digitado somam na mesma forma.
         assert resp.data["totals_by_method"] == {
-            "pix": Decimal("665"), "dinheiro": Decimal("-30"), "credito": Decimal("45"),
+            "pix": Decimal("595"), "dinheiro": Decimal("-30"), "credito": Decimal("45"),
         }
         por_os = {}
         for t in resp.data["transactions"]:
@@ -284,7 +285,7 @@ class TestFinanceiroPreservaValores:
         assert carteira["sem_dinheiro"].id not in por_os
         assert carteira["valor_zero"].id not in por_os
         assert (("estorno", Decimal("-30.0")) in por_os[carteira["estorno"].id])
-        assert por_os[carteira["legada_finalizada"].id] == [("restante", Decimal("70.0"))]
+        assert carteira["legada_finalizada"].id not in por_os
         assert n <= 2, "campos adiados não podem gerar query por linha"
 
     def test_cliente_descricao_e_datas(self, admin_client, carteira):
@@ -307,8 +308,8 @@ class TestFinanceiroPreservaValores:
         for pagina in (1, 2, 3):
             _, resp = queries_de(admin_client, f"{self.URL}?page={pagina}&page_size=4")
             vistos += [(t["order_id"], t["transaction_type"], t["date"]) for t in resp.data["transactions"]]
-        assert len(vistos) == 9
-        assert len(set(map(str, vistos))) == 9
+        assert len(vistos) == 8
+        assert len(set(map(str, vistos))) == 8
 
 
 @pytest.mark.django_db
@@ -317,9 +318,9 @@ class TestPlanilhaPreservaValores:
 
     def test_linhas_e_totais(self, admin_client, carteira):
         n, resp = queries_de(admin_client, self.URL)
-        # Mesmo leitor do Financeiro: o restante da OS legada finalizada (70) entra,
-        # e o total bate com o total_amount de lá (680).
-        assert resp.data["totals"]["total_recebido"] == 680.0
+        # Mesmo leitor do Financeiro: o saldo da OS legada finalizada (70) não é
+        # dinheiro recebido, e o total bate com o total_amount de lá (610).
+        assert resp.data["totals"]["total_recebido"] == 610.0
         assert resp.data["count"] == 11  # OS sem dinheiro aparecem com valor 0
         linhas = resp.data["results"]
         zerada = [l for l in linhas if l["numero_os"] == carteira["sem_dinheiro"].id]

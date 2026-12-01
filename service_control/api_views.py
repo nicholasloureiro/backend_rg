@@ -285,6 +285,24 @@ def _asks_to_receive_payment(data):
     )
 
 
+def _pending_balance_fields(order):
+    """saldo_pendente (e aviso) para quem finaliza a OS sem receber tudo.
+
+    O saldo não vira dinheiro recebido em relatório nenhum; a tela precisa saber
+    que a OS fechou devendo para cobrar ou corrigir o total.
+    """
+    balance = Decimal(str(order.remaining_payment or 0)).quantize(Decimal("0.01"))
+    fields = {"saldo_pendente": float(max(balance, Decimal("0")))}
+    phase = order.service_order_phase
+    if balance > 0 and phase is not None and phase.name == "FINALIZADO":
+        amount = f"{balance:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+        fields["aviso"] = (
+            f"A OS foi finalizada com saldo de R$ {amount} não recebido. Ele não "
+            "entra no caixa: registre o pagamento quando receber ou corrija o total."
+        )
+    return fields
+
+
 def _redeem_voucher_entries(order, entries, user):
     """Desconta dos vouchers os lançamentos novos que usam voucher (dentro da transação)."""
     today = timezone.localdate()
@@ -1620,6 +1638,7 @@ class ServiceOrderMarkPaidAPIView(APIView):
                     "success": True,
                     "message": "OS marcada como paga e finalizada com sucesso",
                     "data_devolvido": service_order.data_devolvido,
+                    **_pending_balance_fields(service_order),
                 }
             )
 
@@ -1990,6 +2009,7 @@ class ServiceOrderMarkRetrievedAPIView(APIView):
                     "success": True,
                     "message": "OS marcada como retirada com sucesso",
                     "data_retirado": service_order.data_retirado,
+                    **_pending_balance_fields(service_order),
                 }
             )
 

@@ -122,9 +122,7 @@ def payment_source_orders():
     caixa e entra no total recebido.
     """
     return ServiceOrder.objects.filter(
-        Q(payment_details__isnull=False)
-        | Q(advance_payment__gt=0)
-        | Q(service_order_phase__name="FINALIZADO", remaining_payment__gt=0)
+        Q(payment_details__isnull=False) | Q(advance_payment__gt=0)
     )
 
 

@@ -797,8 +797,13 @@ def iter_transactions(order):
     Leitor único do livro para Financeiro, Planilha e Dashboard: forma canônica
     (nao_informado quando vazia), estorno negativo, data e hora no relógio de São
     Paulo (hora None quando o lançamento só tem a data) e entry_id em toda linha
-    que vem do livro. OS antigas sem livro geram a linha de sinal pelo valor pago
-    e, se FINALIZADO, a de restante pelo valor restante; essas não têm entry_id.
+    que vem do livro. OS antigas sem livro geram a linha de sinal pelo valor pago,
+    sem entry_id.
+
+    Saldo (remaining_payment) nunca vira linha, nem em OS FINALIZADO: finalizar
+    sem receber (mark-paid, venda retirada sem pagamento) ou subir o total de uma
+    OS fechada deixa saldo que não entrou no caixa. O Painel antigo também nunca
+    o contou; só o Financeiro antigo inventava esse "restante".
     """
     details = order.payment_details
     has_ledger = isinstance(details, list) and bool(details)
@@ -838,23 +843,3 @@ def iter_transactions(order):
                 "date": order_day,
                 "time": None,
             }
-
-    phase = getattr(order, "service_order_phase", None)
-    if phase is None or phase.name != "FINALIZADO":
-        return
-    remaining = _entry_amount(order.remaining_payment)
-    if remaining is None or remaining <= 0:
-        return
-    if has_ledger and any(
-        isinstance(entry, dict) and entry.get("tipo") == "restante" for entry in details
-    ):
-        return
-    yield {
-        "entry_id": None,
-        "tipo": "restante",
-        "amount": remaining,
-        "method": _legacy_method(order),
-        "parcelas": None,
-        "date": _iso_day(order.data_devolvido) or order_day,
-        "time": None,
-    }

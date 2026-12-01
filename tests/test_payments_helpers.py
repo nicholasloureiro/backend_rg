@@ -548,16 +548,15 @@ class TestIterTransactions:
             "parcelas": None, "date": "2026-01-05", "time": None,
         }]
 
-    def test_legacy_restante_of_finished_order(self):
+    def test_balance_of_finished_order_is_not_received(self):
+        # Antes o leitor inventava um "restante" com o saldo de toda OS FINALIZADO;
+        # saldo não é dinheiro recebido (finalizar sem receber deixava saldo).
         order = self._order(
             advance_payment=Decimal("0"), remaining_payment=Decimal("70"), payment_method="PIX",
             data_devolvido=datetime(2026, 1, 20, 1, 0, tzinfo=ZoneInfo("UTC")),
             service_order_phase=SimpleNamespace(name="FINALIZADO"),
         )
-        assert list(iter_transactions(order)) == [{
-            "entry_id": None, "tipo": "restante", "amount": Decimal("70"), "method": "pix",
-            "parcelas": None, "date": "2026-01-19", "time": None,
-        }]
+        assert list(iter_transactions(order)) == []
 
     def test_restante_in_ledger_skips_legacy_restante(self):
         order = self._order(
