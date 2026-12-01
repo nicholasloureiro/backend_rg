@@ -2,6 +2,7 @@
 Views API para o app service_control
 """
 
+import copy
 import logging
 from datetime import date, timedelta
 from decimal import Decimal
@@ -10,7 +11,13 @@ from django.http import Http404
 from django.utils.dateparse import parse_date
 
 from .api_views_contracts import contract_payload
-from .cancellation import CancellationError, undo_cancellation
+from .cancellation import (
+    CANCELLED_MONEY_ERROR,
+    CancellationError,
+    cancelled_ledger_edit_error,
+    is_cancelled,
+    undo_cancellation,
+)
 from .order_items import drop_overlong_entries, replace_order_items, serialize_order_items
 from .order_update import (
     OrderUpdateError,
@@ -261,6 +268,21 @@ def _payment_voucher_id(forma, raw_voucher_id):
     if not 0 < voucher_id < 2**63:
         return None, "voucher_id inválido."
     return voucher_id, None
+
+
+class _CancelledOrderMoney(Exception):
+    """Fase lida sob trava mostrou a OS cancelada: nada é gravado."""
+
+
+def _cancelled_money_response():
+    return Response({"error": CANCELLED_MONEY_ERROR}, status=status.HTTP_400_BAD_REQUEST)
+
+
+def _asks_to_receive_payment(data):
+    raw = data.get("receive_remaining_payment") if isinstance(data, dict) else None
+    return isinstance(raw, (bool, int, str)) and str(raw).strip().lower() in (
+        "true", "1", "yes", "on", "sim",
+    )
 
 
 def _redeem_voucher_entries(order, entries, user):
@@ -1819,6 +1841,9 @@ class ServiceOrderMarkRetrievedAPIView(APIView):
                     {"error": "OS não possui fase definida."},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
+
+            if is_cancelled(service_order) and _asks_to_receive_payment(request.data):
+                return _cancelled_money_response()
 
             # Verificar se já está na fase AGUARDANDO_DEVOLUCAO
             if service_order.service_order_phase.name == "AGUARDANDO_DEVOLUCAO":
@@ -4139,6 +4164,8 @@ class ServiceOrderRefundAPIView(APIView):
                     {"error": "Apenas administradores podem lançar estornos."},
                     status=status.HTTP_403_FORBIDDEN,
                 )
+            if is_cancelled(service_order):
+                return _cancelled_money_response()
 
             amount = request.data.get("amount")
             forma_pagamento = request.data.get("forma_pagamento", "")
@@ -4169,14 +4196,26 @@ class ServiceOrderRefundAPIView(APIView):
                 motivo=motivo,
                 parcelas=parcelas,
             )
-            service_order.payment_details = ledger_for_new_entries(service_order) + [entry]
-            service_order.payment_method = append_methods(
-                service_order.payment_method, [entry]
-            )
-            service_order.advance_payment = (
-                service_order.advance_payment or Decimal("0")
-            ) - refund_amount
-            service_order.save()
+            try:
+                with transaction.atomic():
+                    # Trava a OS: um cancelamento ao mesmo tempo não escapa da regra.
+                    service_order = ServiceOrder.objects.select_for_update().get(
+                        id=service_order.id
+                    )
+                    if is_cancelled(service_order):
+                        raise _CancelledOrderMoney
+                    service_order.payment_details = (
+                        ledger_for_new_entries(service_order) + [entry]
+                    )
+                    service_order.payment_method = append_methods(
+                        service_order.payment_method, [entry]
+                    )
+                    service_order.advance_payment = (
+                        service_order.advance_payment or Decimal("0")
+                    ) - refund_amount
+                    service_order.save()
+            except _CancelledOrderMoney:
+                return _cancelled_money_response()
 
             return Response(
                 {
@@ -4206,6 +4245,8 @@ class ServiceOrderAddPaymentAPIView(APIView):
     def post(self, request, order_id):
         try:
             service_order = get_object_or_404(ServiceOrder, id=order_id)
+            if is_cancelled(service_order):
+                return _cancelled_money_response()
 
             payments = request.data.get("payments", [])
             if not payments or not isinstance(payments, list):
@@ -4279,6 +4320,8 @@ class ServiceOrderAddPaymentAPIView(APIView):
                     service_order = ServiceOrder.objects.select_for_update().get(
                         id=service_order.id
                     )
+                    if is_cancelled(service_order):
+                        raise _CancelledOrderMoney
                     _redeem_voucher_entries(service_order, new_entries, request.user)
                     service_order.payment_details = (
                         ledger_for_new_entries(service_order) + new_entries
@@ -4292,6 +4335,8 @@ class ServiceOrderAddPaymentAPIView(APIView):
                     service_order.save()
             except VoucherError as error:
                 return Response({"error": error.message}, status=error.status_code)
+            except _CancelledOrderMoney:
+                return _cancelled_money_response()
 
             return Response(
                 {
@@ -4395,17 +4440,27 @@ class ServiceOrderPaymentEntryAPIView(APIView):
             )
         return None
 
+    @staticmethod
+    def _locked_order(order_id):
+        # Trava a OS: um cancelamento ao mesmo tempo não passa entre a leitura da
+        # fase e a gravação do livro.
+        return get_object_or_404(ServiceOrder.objects.select_for_update(), id=order_id)
+
     def patch(self, request, order_id, entry_id):
         block = self._require_admin(request)
         if block:
             return block
-        service_order = get_object_or_404(ServiceOrder, id=order_id)
+        with transaction.atomic():
+            return self._patch(request, self._locked_order(order_id), entry_id)
+
+    def _patch(self, request, service_order, entry_id):
         idx, entry, details = self._find_entry(service_order, entry_id)
         if entry is None:
             return Response(
                 {"error": "Pagamento não encontrado."},
                 status=status.HTTP_404_NOT_FOUND,
             )
+        details_before = copy.deepcopy(details)
 
         if "amount" in request.data:
             try:
@@ -4458,6 +4513,11 @@ class ServiceOrderPaymentEntryAPIView(APIView):
             entry["motivo"] = request.data["motivo"]
 
         details[idx] = entry
+        cancelled_block = cancelled_ledger_edit_error(
+            service_order, details_before, details, restores_voucher=False
+        )
+        if cancelled_block:
+            return Response({"error": cancelled_block}, status=status.HTTP_400_BAD_REQUEST)
         self._persist(service_order, details)
 
         return Response({
@@ -4472,18 +4532,27 @@ class ServiceOrderPaymentEntryAPIView(APIView):
         block = self._require_admin(request)
         if block:
             return block
-        service_order = get_object_or_404(ServiceOrder, id=order_id)
+        with transaction.atomic():
+            return self._delete(request, self._locked_order(order_id), entry_id)
+
+    def _delete(self, request, service_order, entry_id):
         idx, entry, details = self._find_entry(service_order, entry_id)
         if entry is None:
             return Response(
                 {"error": "Pagamento não encontrado."},
                 status=status.HTTP_404_NOT_FOUND,
             )
+        details_before = list(details)
         removed = details.pop(idx)
-        with transaction.atomic():
-            if isinstance(removed, dict) and removed.get("voucher_id"):
-                restore_entry(removed, request.user)
-            self._persist(service_order, details)
+        restores_voucher = isinstance(removed, dict) and bool(removed.get("voucher_id"))
+        cancelled_block = cancelled_ledger_edit_error(
+            service_order, details_before, details, restores_voucher
+        )
+        if cancelled_block:
+            return Response({"error": cancelled_block}, status=status.HTTP_400_BAD_REQUEST)
+        if restores_voucher:
+            restore_entry(removed, request.user)
+        self._persist(service_order, details)
         return Response({
             "success": True,
             "message": "Pagamento removido com sucesso",

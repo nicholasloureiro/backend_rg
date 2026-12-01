@@ -39,6 +39,19 @@ CENTS = Decimal("0.01")
 
 PAYMENT_DATE_ERROR = "Data do estorno inválida. Use AAAA-MM-DD ou data e hora ISO."
 
+# O cancelamento fecha a conta da OS: o voucher saiu do valor pago naquele momento.
+# Dinheiro novo ou desfeito depois disso não entra no voucher e deixa total,
+# multa e crédito descasados; o caminho é desfazer o cancelamento, que devolve
+# os totais e anula o voucher, e lançar de novo.
+CANCELLED_MONEY_ERROR = (
+    "OS cancelada: use o voucher gerado no cancelamento ou desfaça o cancelamento "
+    "antes de lançar valores."
+)
+CANCELLED_LEDGER_EDIT_ERROR = (
+    "OS cancelada: o valor pago já foi acertado no cancelamento. Desfaça o "
+    "cancelamento antes de excluir ou alterar o valor deste lançamento."
+)
+
 
 class CancellationError(Exception):
     """Cancelamento recusado; a mensagem vai para o usuário."""
@@ -47,6 +60,27 @@ class CancellationError(Exception):
         super().__init__(message)
         self.message = message
         self.status_code = status_code
+
+
+def is_cancelled(order):
+    phase = order.service_order_phase
+    return phase is not None and phase.name == CANCELLED
+
+
+def cancelled_ledger_edit_error(order, details_before, details_after, restores_voucher):
+    """Mensagem quando mexer no livro de uma OS cancelada mudaria dinheiro; None se pode.
+
+    Vale também para administrador: apagar um lançamento de voucher aqui devolveria
+    o saldo ao voucher antigo com o voucher do cancelamento (que já contou esse
+    valor como pago) ainda vivo, e o cliente ficaria com o crédito duas vezes.
+    """
+    if not is_cancelled(order):
+        return None
+    if restores_voucher:
+        return CANCELLED_LEDGER_EDIT_ERROR
+    if recompute_advance_payment(details_before) != recompute_advance_payment(details_after):
+        return CANCELLED_LEDGER_EDIT_ERROR
+    return None
 
 
 def _money(value):
