@@ -28,6 +28,7 @@ from .order_update import (
     apply_payment_strict,
     assign_current_contract,
     check_total_allowed,
+    requester_is_admin,
 )
 from .payments import (
     PaymentLedgerError,
@@ -83,7 +84,13 @@ from .metrics import (
     ticket_medio,
 )
 from .origins import ACTIVE_ORIGIN_VALUES
-from .vouchers import VoucherError, redeem, restore_entry, voucher_payload
+from .vouchers import (
+    VoucherError,
+    cancellation_undo_block,
+    redeem,
+    restore_entry,
+    voucher_payload,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -4582,10 +4589,46 @@ class ServiceOrderPaymentEntryAPIView(APIView):
         })
 
 
+# Ordem do fluxo: a troca de fase só volta (nunca pula adiante); de CANCELADA a
+# OS pode voltar a qualquer fase em andamento (desfazer o cancelamento).
+PHASE_FLOW = [
+    "PENDENTE", "EM_PRODUCAO", "AGUARDANDO_RETIRADA", "AGUARDANDO_DEVOLUCAO", "FINALIZADO",
+]
+
+
+def change_phase_options(order):
+    """Fases que a tela "Alterar fase" oferece e o motivo de bloqueio, se houver."""
+    current = order.service_order_phase.name if order.service_order_phase else None
+    blocked = None
+    if current == CANCELLED:
+        targets = list(PHASE_FLOW)
+        # RECUSADA com dinheiro é a recusa paga que o cancelamento substituiu.
+        if net_paid(order) <= 0:
+            targets.append("RECUSADA")
+        blocked = cancellation_undo_block(order)
+    elif current in PHASE_FLOW:
+        targets = PHASE_FLOW[: PHASE_FLOW.index(current)]
+    else:
+        targets = []
+    return {"fase_atual": current, "fases": targets, "bloqueio": blocked}
+
+
 class ServiceOrderChangePhaseAPIView(APIView):
     """Alterar fase da OS (admin only) — permite reverter para fases anteriores"""
 
     permission_classes = [IsAuthenticated]
+
+    def get(self, request, order_id):
+        """Fases para onde o administrador pode levar a OS (inclui desfazer cancelamento)."""
+        service_order = get_object_or_404(
+            ServiceOrder.objects.select_related("service_order_phase"), id=order_id
+        )
+        if not requester_is_admin(request.user):
+            return Response(
+                {"error": "Apenas administradores podem alterar a fase da OS."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        return Response(change_phase_options(service_order))
 
     def post(self, request, order_id):
         try:

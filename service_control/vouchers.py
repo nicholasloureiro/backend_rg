@@ -238,24 +238,38 @@ def restore_entry(entry, user):
     return voucher
 
 
+def _live_cancellation_vouchers(order):
+    return Voucher.objects.filter(
+        origin_order=order, origin=Voucher.ORIGIN_CANCELAMENTO
+    ).exclude(status=Voucher.STATUS_CANCELADO)
+
+
+def _used_voucher_message(vouchers):
+    used = [voucher.code for voucher in vouchers if voucher.usages.exists()]
+    if not used:
+        return None
+    return (
+        "O voucher gerado no cancelamento já foi usado "
+        f"({', '.join(used)}). Desfaça os pagamentos com esse voucher antes de "
+        "tirar a OS de CANCELADA."
+    )
+
+
+def cancellation_undo_block(order):
+    """Por que a OS não pode sair de CANCELADA agora; None se pode. Só lê."""
+    return _used_voucher_message(list(_live_cancellation_vouchers(order)))
+
+
 def void_cancellation_vouchers(order):
     """Anula o crédito gerado no cancelamento da OS, se ainda não foi usado.
 
     Devolve a mensagem de erro quando algum já foi usado (a OS não pode sair de
     CANCELADA sem estornar esse uso à mão), senão None.
     """
-    vouchers = list(
-        Voucher.objects.select_for_update()
-        .filter(origin_order=order, origin=Voucher.ORIGIN_CANCELAMENTO)
-        .exclude(status=Voucher.STATUS_CANCELADO)
-    )
-    used = [voucher.code for voucher in vouchers if voucher.usages.exists()]
-    if used:
-        return (
-            "O voucher gerado no cancelamento já foi usado "
-            f"({', '.join(used)}). Desfaça os pagamentos com esse voucher antes de "
-            "tirar a OS de CANCELADA."
-        )
+    vouchers = list(_live_cancellation_vouchers(order).select_for_update())
+    blocked = _used_voucher_message(vouchers)
+    if blocked:
+        return blocked
     for voucher in vouchers:
         voucher.status = Voucher.STATUS_CANCELADO
         voucher.balance = Decimal("0")
