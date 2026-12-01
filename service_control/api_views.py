@@ -137,6 +137,8 @@ _orders_for_phase_tab = orders_for_phase_tab
 
 MAX_PHASE_PAGE_SIZE = 200
 PAYMENT_DATE_ERROR = "Data do pagamento inválida. Use AAAA-MM-DD ou data e hora ISO."
+ADD_PAYMENT_TIPOS = ("sinal", "parcial", "restante")
+ADD_PAYMENT_TIPO_ERROR = "Tipo do pagamento inválido. Use sinal, parcial ou restante."
 
 
 def _first_error(errors, path=""):
@@ -4207,11 +4209,22 @@ class ServiceOrderAddPaymentAPIView(APIView):
                         {"error": voucher_error}, status=status.HTTP_400_BAD_REQUEST
                     )
 
+                # Estorno e indenização têm rota e regra próprias (refund/, virtual):
+                # aqui só entra dinheiro do próprio aluguel.
+                raw_tipo = pag.get("tipo")
+                tipo = raw_tipo.strip().lower() if isinstance(raw_tipo, str) else raw_tipo
+                if tipo in (None, ""):
+                    tipo = "parcial"
+                if tipo not in ADD_PAYMENT_TIPOS:
+                    return Response(
+                        {"error": ADD_PAYMENT_TIPO_ERROR}, status=status.HTTP_400_BAD_REQUEST
+                    )
+
                 total_added += pag_amount
                 new_entries.append(build_payment_entry(
                     float(pag_amount),
                     forma,
-                    "parcial",
+                    tipo,
                     data=data_pagamento,
                     parcelas=parcelas,
                     voucher_id=voucher_id,

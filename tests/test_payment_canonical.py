@@ -118,6 +118,36 @@ class TestAddPayment:
         os_pix.refresh_from_db()
         assert len(os_pix.payment_details) == 1
 
+    @pytest.mark.parametrize("tipo, stored", [
+        (None, "parcial"),
+        ("", "parcial"),
+        ("sinal", "sinal"),
+        ("RESTANTE", "restante"),
+        ("parcial", "parcial"),
+    ])
+    def test_tipo_is_kept_and_defaults_to_parcial(self, admin_client, os_pix, tipo, stored):
+        payment = {"amount": 50, "forma_pagamento": "pix"}
+        if tipo is not None:
+            payment["tipo"] = tipo
+        resp = admin_client.post(
+            _url(os_pix, "add-payment"), {"payments": [payment]}, format="json"
+        )
+        assert resp.status_code == 200, resp.content
+        os_pix.refresh_from_db()
+        assert os_pix.payment_details[-1]["tipo"] == stored
+
+    @pytest.mark.parametrize("tipo", ["estorno", "indenizacao", "xyz", 3])
+    def test_other_tipo_is_400_and_nothing_saved(self, admin_client, os_pix, tipo):
+        resp = admin_client.post(
+            _url(os_pix, "add-payment"),
+            {"payments": [{"amount": 50, "forma_pagamento": "pix", "tipo": tipo}]},
+            format="json",
+        )
+        assert resp.status_code == 400, resp.content
+        assert resp.data["error"] == "Tipo do pagamento inválido. Use sinal, parcial ou restante."
+        os_pix.refresh_from_db()
+        assert len(os_pix.payment_details) == 1
+
     def test_payment_at_2330_stays_on_the_local_day(self, admin_client, os_pix):
         with mock.patch("django.utils.timezone.now", return_value=LATE_NIGHT_UTC):
             resp = admin_client.post(
