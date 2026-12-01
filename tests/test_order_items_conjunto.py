@@ -11,7 +11,7 @@ Limites
     Given an OS with items
     When a text field is longer than its column
     Then the strict save is a 400 and the old items survive
-    And the draft skips only that entry and warns
+    And the draft keeps every saved item and warns naming the field
 
 Meia
     Given a meia in acessorios
@@ -199,7 +199,9 @@ class TestLimits:
         assert response.status_code == 400, response.content
         assert _old_colors(order) == ["ANTIGO"]
 
-    def test_draft_skips_only_the_too_long_entry_and_warns(self, admin_client, order):
+    def test_draft_with_a_too_long_entry_keeps_old_items_and_warns(self, admin_client, order):
+        # Antes o rascunho pulava só a entrada longa e trocava o resto: a peça
+        # salva no lugar dela sumia da OS. Agora nada é trocado.
         response = _put(
             admin_client,
             order,
@@ -210,17 +212,16 @@ class TestLimits:
             draft=True,
         )
         assert response.status_code == 200, response.content
-        assert [w["code"] for w in response.data["warnings"]] == ["item_ignorado"]
-        ordem = _detail(admin_client, order)
-        assert [i["tipo"] for i in ordem["itens"]] == ["camisa"]
-        assert [a["tipo"] for a in ordem["acessorios"]] == ["gravata"]
+        assert [w["code"] for w in response.data["warnings"]] == ["itens_nao_salvos"]
+        assert response.data["warnings"][0]["field"] == "numero"
+        assert _old_colors(order) == ["ANTIGO"]
 
     def test_draft_where_every_entry_is_too_long_keeps_old_items(self, admin_client, order):
         response = _put(
             admin_client, order, {"itens": [{"tipo": "paleto", "numero": "4" * 51}]}, draft=True
         )
         assert response.status_code == 200, response.content
-        assert [w["code"] for w in response.data["warnings"]] == ["item_ignorado"]
+        assert [w["code"] for w in response.data["warnings"]] == ["itens_nao_salvos"]
         assert _old_colors(order) == ["ANTIGO"]
 
     def test_draft_counts_a_non_text_value_by_its_digits(self, admin_client, order):
@@ -228,7 +229,7 @@ class TestLimits:
             admin_client, order, {"itens": [{"tipo": "paleto", "numero": int("4" * 60)}]}, draft=True
         )
         assert response.status_code == 200, response.content
-        assert [w["code"] for w in response.data["warnings"]] == ["item_ignorado"]
+        assert [w["code"] for w in response.data["warnings"]] == ["itens_nao_salvos"]
         assert _old_colors(order) == ["ANTIGO"]
 
 

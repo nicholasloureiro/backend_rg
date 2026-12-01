@@ -162,29 +162,65 @@ def serialize_order_items(order):
     return buckets["itens"], buckets["acessorios"]
 
 
-def _too_long(entry, limits):
+FIELD_LABELS = {
+    "tipo": "Tipo",
+    "numero": "Número",
+    "cor": "Cor",
+    "manga": "Manga",
+    "marca": "Marca",
+    "ajuste": "Ajuste",
+    "extras": "Extras",
+    "cintura": "Cintura",
+    "perna": "Perna",
+    "ajuste_cintura": "Ajuste da cintura",
+    "ajuste_comprimento": "Ajuste do comprimento",
+    "descricao": "Descrição",
+}
+
+
+def _overlong_field(entry, limits):
+    """(campo, limite) do primeiro texto maior que a coluna; None se cabe tudo."""
     for field, limit in limits.items():
         value = entry.get(field)
         # Número também vai para coluna de texto: conta pelos dígitos gravados.
         if isinstance(value, (int, float)) and not isinstance(value, bool):
             value = str(value)
         if isinstance(value, str) and len(value.strip()) > limit:
-            return True
-    return False
+            return field, limit
+    return None
 
 
-def drop_overlong_entries(itens, acessorios):
-    """Rascunho: tira as entradas com texto maior que a coluna. Devolve (itens, acessorios, quantas saíram)."""
-    dropped = 0
-    kept = []
+def first_overlong_entry(itens, acessorios):
+    """Rascunho: aviso do primeiro campo maior que a coluna, ou None.
+
+    O rascunho troca todos os itens de uma vez. Pular só a entrada longa apagava
+    a peça salva (com as medidas) sem gravar a nova; por isso, com um campo longo,
+    nenhum item é trocado e o aviso diz qual campo encurtar.
+    """
     for entries, limits in ((itens, ITEM_TEXT_LIMITS), (acessorios, ACCESSORY_TEXT_LIMITS)):
         if not isinstance(entries, list):
-            kept.append(entries)
             continue
-        survivors = [e for e in entries if not (isinstance(e, dict) and _too_long(e, limits))]
-        dropped += len(entries) - len(survivors)
-        kept.append(survivors)
-    return kept[0], kept[1], dropped
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            found = _overlong_field(entry, limits)
+            if found is None:
+                continue
+            field, limit = found
+            tipo = str(entry.get("tipo") or "").strip()[:20]
+            piece = f" ({tipo})" if tipo else ""
+            return {
+                "code": "itens_nao_salvos",
+                "field": field,
+                "limit": limit,
+                "tipo": tipo or None,
+                "message": (
+                    f"Peças e acessórios não foram salvos neste rascunho: o campo "
+                    f"{FIELD_LABELS.get(field, field)}{piece} passa de {limit} caracteres. "
+                    "As peças já salvas continuam na OS; encurte o campo e salve de novo."
+                ),
+            }
+    return None
 
 
 def _conjunto(entry):

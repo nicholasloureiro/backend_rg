@@ -18,7 +18,7 @@ from .cancellation import (
     is_cancelled,
     undo_cancellation,
 )
-from .order_items import drop_overlong_entries, replace_order_items, serialize_order_items
+from .order_items import first_overlong_entry, replace_order_items, serialize_order_items
 from .order_update import (
     OrderUpdateError,
     apply_contract_template,
@@ -1174,22 +1174,18 @@ class ServiceOrderUpdateAPIView(APIView):
             if os_data.get("observacoes") is not None:
                 service_order.observations = os_data["observacoes"]
 
-            # Itens e acessórios (se enviados, substituir os existentes). Entrada
-            # com texto maior que a coluna sai com aviso, sem derrubar as outras.
-            itens, acessorios, ignorados = drop_overlong_entries(
-                os_data.get("itens", []), os_data.get("acessorios", [])
-            )
-            if ignorados:
-                warnings.append(
-                    {
-                        "code": "item_ignorado",
-                        "message": (
-                            f"{ignorados} item(ns) com texto longo demais não foram "
-                            "salvos. Encurte o campo antes de finalizar a OS."
-                        ),
-                    }
+            # Itens e acessórios (se enviados, substituir os existentes). Com um
+            # texto maior que a coluna nada é trocado: as peças salvas ficam e o
+            # aviso diz qual campo encurtar.
+            itens = os_data.get("itens", [])
+            acessorios = os_data.get("acessorios", [])
+            overlong = first_overlong_entry(itens, acessorios)
+            if overlong:
+                warnings.append(overlong)
+            else:
+                replace_order_items(
+                    service_order, itens, acessorios, request.user, strict=False
                 )
-            replace_order_items(service_order, itens, acessorios, request.user, strict=False)
 
             # Cliente (sem merge). O rascunho nunca falha por causa do CPF: avisa
             # e deixa o cadastro como estava, para o atendente corrigir antes de
