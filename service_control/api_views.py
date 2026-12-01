@@ -10,7 +10,18 @@ from decimal import Decimal
 from django.http import Http404
 from django.utils.dateparse import parse_date
 
+from accounts.client_identity import (
+    add_missing_address,
+    add_missing_contact,
+    chose_existing,
+    cpf_owner,
+    cpf_taken_response,
+    cpf_taken_warning,
+    is_client,
+)
+
 from .api_views_contracts import contract_payload
+from .client_link import link_order_to_existing
 from .cancellation import (
     CANCELLED_MONEY_ERROR,
     CancellationError,
@@ -558,6 +569,16 @@ class ServiceOrderCreateAPIView(APIView):
                     status=status.HTTP_400_BAD_REQUEST,
                 )
 
+            # CPF de outra pessoa: só segue se o atendente escolheu esse cadastro,
+            # e aí nome e contatos dela não mudam.
+            dono = cpf_owner(order_data["cpf"])
+            if dono and not chose_existing(
+                dono,
+                flag=request.data.get("usar_cliente_existente"),
+                chosen_id=request.data.get("cliente_id"),
+            ):
+                return cpf_taken_response(dono)
+
             # Buscar ou criar cidade
             city_obj = None
             cidade_nome = order_data["endereco"].get("cidade")
@@ -572,13 +593,11 @@ class ServiceOrderCreateAPIView(APIView):
 
             # Buscar ou criar cliente
             pt, _ = PersonType.objects.get_or_create(type="CLIENTE")
-            person, _ = Person.objects.get_or_create(
+            person = dono or Person.objects.create(
                 cpf=order_data["cpf"],
-                defaults={
-                    "name": order_data["cliente"].upper(),
-                    "person_type": pt,
-                    "created_by": request.user,
-                },
+                name=order_data["cliente"].upper(),
+                person_type=pt,
+                created_by=request.user,
             )
 
             # Criar contato (verificando duplicatas)
@@ -590,7 +609,9 @@ class ServiceOrderCreateAPIView(APIView):
                 email = None
 
             # Criar contato apenas se tiver email ou telefone
-            if email or telefone:
+            if dono:
+                add_missing_contact(dono, telefone, email, request.user)
+            elif email or telefone:
                 PersonsContacts.objects.get_or_create(
                     phone=telefone,
                     person=person,
@@ -598,7 +619,17 @@ class ServiceOrderCreateAPIView(APIView):
                 )
 
             # Criar endereço se cidade for informada
-            if city_obj:
+            if dono:
+                add_missing_address(
+                    dono,
+                    request.user,
+                    city_obj,
+                    street=order_data["endereco"].get("rua"),
+                    number=order_data["endereco"].get("numero"),
+                    cep=order_data["endereco"].get("cep"),
+                    neighborhood=order_data["endereco"].get("bairro"),
+                )
+            elif city_obj:
                 PersonsAdresses.objects.get_or_create(
                     person=person,
                     street=order_data["endereco"].get("rua") or "",
@@ -677,8 +708,12 @@ class ServiceOrderCreateAPIView(APIView):
     
     **CPF do cliente é obrigatório** neste momento (diferente da triagem onde é opcional).
     
-    Se o cliente foi criado na triagem sem CPF e o CPF informado pertencer a um cliente já existente,
-    os dados (contatos e endereços) serão transferidos para o cliente existente e a pessoa temporária será removida.""",
+    CPF de outra pessoa → 409 `{error, code: "cpf_ja_cadastrado", person: {id, name}}`, sem gravar
+    nada, a não ser que o payload traga `usar_cliente_existente: true` (em `cliente` ou na raiz) ou
+    `cliente.id` igual ao do dono. Com a escolha, a OS passa a ser do dono do CPF, cujo nome e CPF
+    não mudam; telefone, e-mail e endereço digitados (ou da pessoa temporária da triagem) só
+    preenchem um tipo de dado que ele não tem. A pessoa temporária só é apagada quando nada mais
+    aponta para ela. No rascunho (?draft=true) o conflito vira aviso `cpf_ja_cadastrado`.""",
     request=FrontendServiceOrderUpdateSerializer,
     responses={
         200: {
@@ -692,6 +727,7 @@ class ServiceOrderCreateAPIView(APIView):
         },
         400: {"description": "CPF do cliente é obrigatório e deve conter 11 dígitos"},
         404: {"description": "Ordem de serviço não encontrada"},
+        409: {"description": "CPF já cadastrado para outra pessoa (cpf_ja_cadastrado)"},
         500: {"description": "Erro interno do servidor"},
     },
 )
@@ -842,81 +878,52 @@ class ServiceOrderUpdateAPIView(APIView):
 
                 pessoa_temporaria = current_renter and not current_renter.cpf
 
-                # Verificar se o CPF informado já existe em outra pessoa (exceto CPF de infant)
-                existing_person_with_cpf = None
-                if cpf_valido:
-                    existing_person_with_cpf = Person.objects.filter(cpf=cpf_limpo).first()
+                # CPF de outra pessoa: recusa antes de gravar qualquer coisa, a não
+                # ser que o atendente tenha escolhido usar aquele cadastro.
+                outro_dono = (
+                    cpf_owner(cpf_limpo, exclude=current_renter) if cpf_valido else None
+                )
+                if outro_dono and not chose_existing(
+                    outro_dono,
+                    flag=cliente_data.get("usar_cliente_existente")
+                    or data.get("usar_cliente_existente"),
+                    chosen_id=cliente_data.get("id"),
+                ):
+                    return cpf_taken_response(outro_dono)
 
-                if pessoa_temporaria:
-                    # Cliente atual foi criado na triagem sem CPF
-                    if existing_person_with_cpf:
-                        with transaction.atomic():
-                            # CPF pertence a cliente já existente - transferir dados e vincular
-                            # Transferir contatos da pessoa temporária para a pessoa existente
-                            for contact in current_renter.contacts.all():
-                                # Verificar se já existe contato igual na pessoa destino
-                                existing = PersonsContacts.objects.filter(
-                                    person=existing_person_with_cpf,
-                                    email=contact.email,
-                                    phone=contact.phone,
-                                ).exists()
-                                if not existing:
-                                    contact.person = existing_person_with_cpf
-                                    contact.save()
+                existing_person_with_cpf = outro_dono
+                if cpf_valido and not outro_dono and current_renter:
+                    if current_renter.cpf == cpf_limpo:
+                        existing_person_with_cpf = current_renter
 
-                            # Transferir endereços da pessoa temporária para a pessoa existente
-                            for address in current_renter.personsadresses_set.all():
-                                # Verificar se já existe endereço igual na pessoa destino
-                                existing = PersonsAdresses.objects.filter(
-                                    person=existing_person_with_cpf,
-                                    street=address.street,
-                                    number=address.number,
-                                    cep=address.cep,
-                                    neighborhood=address.neighborhood,
-                                    complemento=address.complemento,
-                                    city=address.city,
-                                ).exists()
-                                if not existing:
-                                    address.person = existing_person_with_cpf
-                                    address.save()
+                # Nome, CPF e contatos só mudam no cadastro da própria OS e se ele
+                # for de cliente; o dono de um CPF escolhido fica como está.
+                cadastro_travado = bool(outro_dono) or (
+                    current_renter is not None and not is_client(current_renter)
+                )
 
-                            # Atualizar nome se fornecido
-                            if cliente_data.get("nome"):
-                                existing_person_with_cpf.name = cliente_data["nome"].upper()
-                                existing_person_with_cpf.save()
-
-                            # Atualizar renter da OS para a pessoa existente
-                            person = existing_person_with_cpf
-                            service_order.renter = person
-
-                            # Verificar se pessoa temporária não está vinculada a outras OS (com lock)
-                            other_os_count = (
-                                ServiceOrder.objects.select_for_update()
-                                .filter(renter=current_renter)
-                                .exclude(id=service_order.id)
-                                .count()
-                            )
-
-                            # Se pessoa temporária não tem outras OS, pode ser removida
-                            if other_os_count == 0:
-                                current_renter.delete()
-                    else:
-                        # CPF não existe - atualizar pessoa temporária com o CPF
-                        current_renter.cpf = cpf_limpo
-                        current_renter.is_infant = is_infant
-                        if cliente_data.get("nome"):
-                            current_renter.name = cliente_data["nome"].upper()
-                        current_renter.save()
-                        person = current_renter
+                if outro_dono:
+                    # Escolha explícita: a OS passa a ser do dono do CPF. Um
+                    # temporário da triagem só preenche o que falta nele.
+                    person = outro_dono
+                    link_order_to_existing(service_order, outro_dono, request.user)
+                elif pessoa_temporaria:
+                    # Cliente criado na triagem sem CPF, e o CPF é novo: passa a ser dele
+                    current_renter.cpf = cpf_limpo
+                    current_renter.is_infant = is_infant
+                    if cliente_data.get("nome"):
+                        current_renter.name = cliente_data["nome"].upper()
+                    current_renter.save()
+                    person = current_renter
                 else:
                     # Fluxo normal: cliente já tem CPF ou é infant
                     if existing_person_with_cpf:
-                        # Atualizar nome se mudou
-                        if cliente_data.get("nome") and existing_person_with_cpf.name != cliente_data["nome"].upper():
-                            existing_person_with_cpf.name = cliente_data["nome"].upper()
-                        # Atualizar is_infant se mudou
-                        existing_person_with_cpf.is_infant = is_infant
-                        existing_person_with_cpf.save()
+                        # Aqui é o próprio cliente da OS (o CPF dele mesmo).
+                        if not cadastro_travado:
+                            if cliente_data.get("nome") and existing_person_with_cpf.name != cliente_data["nome"].upper():
+                                existing_person_with_cpf.name = cliente_data["nome"].upper()
+                            existing_person_with_cpf.is_infant = is_infant
+                            existing_person_with_cpf.save()
                         person = existing_person_with_cpf
                     elif current_renter and current_renter.is_infant:
                         # Cliente infant existente - atualizar dados
@@ -960,8 +967,10 @@ class ServiceOrderUpdateAPIView(APIView):
                     phone=telefone_cliente or None,
                 ).first()
 
+                if cadastro_travado:
+                    add_missing_contact(person, telefone_cliente, email_cliente, request.user)
                 # Só criar novo contato se não existir um com os mesmos dados
-                if not existing_contact and (email_cliente or telefone_cliente):
+                elif not existing_contact and (email_cliente or telefone_cliente):
                     # Tratar email vazio como None
                     email_final = email_cliente if email_cliente else None
                     PersonsContacts.objects.create(
@@ -979,6 +988,20 @@ class ServiceOrderUpdateAPIView(APIView):
                         # Pegar apenas o último endereço da lista
                         endereco = enderecos[-1]
 
+                    if enderecos and cadastro_travado:
+                        add_missing_address(
+                            person,
+                            request.user,
+                            City.objects.filter(
+                                name__iexact=(endereco.get("cidade") or "").upper()
+                            ).first(),
+                            street=endereco.get("rua"),
+                            number=endereco.get("numero"),
+                            cep=endereco.get("cep"),
+                            neighborhood=endereco.get("bairro"),
+                            complemento=endereco.get("complemento"),
+                        )
+                    elif enderecos:
                         # Buscar cidade
                         city, _ = City.objects.get_or_create(
                             name=endereco["cidade"].upper(),
@@ -1190,45 +1213,48 @@ class ServiceOrderUpdateAPIView(APIView):
             # Cliente (sem merge). O rascunho nunca falha por causa do CPF: avisa
             # e deixa o cadastro como estava, para o atendente corrigir antes de
             # finalizar em vez de descobrir o erro no último passo.
-            if service_order.renter:
+            if service_order.renter and cliente_data:
                 renter = service_order.renter
-                if cliente_data.get("nome"):
-                    renter.name = cliente_data["nome"].upper()
                 cpf_raw = cliente_data.get("cpf")
                 cpf_informado = cpf_raw not in (None, "") and not is_placeholder_cpf(cpf_raw)
-                if cpf_informado:
-                    cpf_limpo = normalize_cpf(cpf_raw)
-                    cpf_valido = validate_cpf(cpf_limpo)
-                    dono = (
-                        Person.objects.filter(cpf=cpf_limpo).exclude(id=renter.id).first()
-                        if cpf_valido
-                        else None
+                cpf_limpo = normalize_cpf(cpf_raw) if cpf_informado else ""
+                cpf_valido = cpf_informado and validate_cpf(cpf_limpo)
+                dono = cpf_owner(cpf_limpo, exclude=renter) if cpf_valido else None
+                escolheu_dono = bool(dono) and chose_existing(
+                    dono,
+                    flag=cliente_data.get("usar_cliente_existente")
+                    or raw.get("usar_cliente_existente"),
+                    chosen_id=cliente_data.get("id"),
+                )
+
+                if cpf_informado and not cpf_valido:
+                    warnings.append(
+                        {
+                            "code": "cpf_invalido",
+                            "field": "cpf",
+                            "message": "CPF inválido. Verifique os dígitos antes de finalizar a OS.",
+                        }
                     )
-                    if not cpf_valido:
-                        warnings.append(
-                            {
-                                "code": "cpf_invalido",
-                                "field": "cpf",
-                                "message": "CPF inválido. Verifique os dígitos antes de finalizar a OS.",
-                            }
-                        )
-                    elif dono:
-                        warnings.append(
-                            {
-                                "code": "cpf_ja_cadastrado",
-                                "field": "cpf",
-                                "message": (
-                                    f"CPF já cadastrado para {dono.name}. Ao finalizar, "
-                                    "a OS será vinculada a esse cliente."
-                                ),
-                                "person": {"id": dono.id, "name": dono.name},
-                            }
-                        )
-                    elif not renter.cpf:
+                elif dono and not escolheu_dono:
+                    warnings.append(cpf_taken_warning(dono))
+
+                if escolheu_dono:
+                    link_order_to_existing(service_order, dono, request.user)
+                    renter = dono
+                # Nome, telefone e endereço digitados ao lado do CPF de outra
+                # pessoa são dela, não do cadastro atual: até o atendente decidir,
+                # o rascunho não grava nenhum dos dois.
+                aguardando_decisao = bool(dono) and not escolheu_dono
+                cadastro_travado = escolheu_dono or not is_client(renter)
+
+                if not aguardando_decisao and not cadastro_travado:
+                    if cliente_data.get("nome"):
+                        renter.name = cliente_data["nome"].upper()
+                    if cpf_valido and not renter.cpf:
                         renter.cpf = cpf_limpo
-                if cliente_data.get("is_infant"):
-                    renter.is_infant = True
-                renter.save()
+                    if cliente_data.get("is_infant"):
+                        renter.is_infant = True
+                    renter.save()
 
                 # Contatos
                 telefone = ""
@@ -1239,7 +1265,11 @@ class ServiceOrderUpdateAPIView(APIView):
                             telefone = c["valor"].strip()
                             break
                 email = (cliente_data.get("email") or "").strip() or None
-                if telefone or email:
+                if aguardando_decisao:
+                    pass
+                elif cadastro_travado:
+                    add_missing_contact(renter, telefone, email, request.user)
+                elif telefone or email:
                     existing_contact = PersonsContacts.objects.filter(
                         person=renter, phone=telefone or None, email=email,
                     ).first()
@@ -1251,13 +1281,24 @@ class ServiceOrderUpdateAPIView(APIView):
 
                 # Endereços
                 enderecos = cliente_data.get("enderecos", [])
-                if enderecos:
+                if enderecos and not aguardando_decisao:
                     endereco = enderecos[-1]
                     cidade_nome = endereco.get("cidade", "").strip()
                     if cidade_nome:
                         try:
                             city_obj = City.objects.filter(name__iexact=cidade_nome.upper()).first()
-                            if city_obj:
+                            if cadastro_travado:
+                                add_missing_address(
+                                    renter,
+                                    request.user,
+                                    city_obj,
+                                    street=endereco.get("rua"),
+                                    number=endereco.get("numero"),
+                                    cep=endereco.get("cep"),
+                                    neighborhood=endereco.get("bairro"),
+                                    complemento=endereco.get("complemento"),
+                                )
+                            elif city_obj:
                                 existing_addr = PersonsAdresses.objects.filter(
                                     person=renter,
                                     street=endereco.get("rua") or "",
@@ -5292,10 +5333,22 @@ class ServiceOrderPreTriageAPIView(APIView):
                     status=status.HTTP_400_BAD_REQUEST,
                 )
 
+            # CPF de outra pessoa: só segue se o atendente escolheu esse cadastro,
+            # e aí nome e contatos dela não mudam.
+            dono = cpf_owner(cpf) if cpf and not is_infant else None
+            if dono and not chose_existing(
+                dono,
+                flag=data.get("usar_cliente_existente"),
+                chosen_id=data.get("cliente_id"),
+            ):
+                return cpf_taken_response(dono)
+
             pt, _ = PersonType.objects.get_or_create(type="CLIENTE")
 
             # Se is_infant=True, gerar UUID placeholder para CPF
-            if is_infant:
+            if dono:
+                person = dono
+            elif is_infant:
                 cpf = new_placeholder_cpf()
                 person = Person.objects.create(
                     name=data.get("cliente_nome", "").upper(),
@@ -5306,13 +5359,11 @@ class ServiceOrderPreTriageAPIView(APIView):
                 )
             # Se CPF foi fornecido, buscar ou criar pessoa por CPF
             elif cpf:
-                person, _ = Person.objects.get_or_create(
+                person = Person.objects.create(
                     cpf=cpf,
-                    defaults={
-                        "name": data.get("cliente_nome", "").upper(),
-                        "person_type": pt,
-                        "created_by": request.user,
-                    },
+                    name=data.get("cliente_nome", "").upper(),
+                    person_type=pt,
+                    created_by=request.user,
                 )
             else:
                 # Criar pessoa temporária sem CPF
@@ -5331,7 +5382,9 @@ class ServiceOrderPreTriageAPIView(APIView):
             telefone = telefone.strip() if telefone else None
 
             # Criar contato apenas se pelo menos um (email ou telefone) foi fornecido
-            if email or telefone:
+            if dono:
+                add_missing_contact(dono, telefone, email, request.user)
+            elif email or telefone:
                 contact_exists = PersonsContacts.objects.filter(
                     phone=telefone, person=person
                 ).exists()
@@ -5346,7 +5399,18 @@ class ServiceOrderPreTriageAPIView(APIView):
             cidade_nome = endereco.get("cidade")
             if cidade_nome:
                 city_obj = City.objects.filter(name__iexact=cidade_nome.upper()).first()
-                if city_obj:
+                if dono:
+                    add_missing_address(
+                        dono,
+                        request.user,
+                        city_obj,
+                        street=endereco.get("rua"),
+                        number=endereco.get("numero"),
+                        cep=endereco.get("cep"),
+                        complemento=endereco.get("complemento"),
+                        neighborhood=endereco.get("bairro"),
+                    )
+                elif city_obj:
                     address_lookup = dict(
                         person=person,
                         street=endereco.get("rua") or "",

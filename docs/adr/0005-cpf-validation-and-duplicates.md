@@ -4,7 +4,7 @@ Date: 2026-04-19
 
 ## Status
 
-Accepted. Amended 2026-11-30 (see "Amendment" below).
+Accepted. Amended 2026-11-30 (see "Amendment" below) and 2026-12-01 (see "Amendment: a typed CPF never takes over another person"; it supersedes decision 4).
 
 ## Context
 
@@ -58,3 +58,42 @@ Each endpoint cleaned the CPF its own way. Some stripped punctuation, some did n
 - The same input gives the same normalized CPF and the same validity everywhere.
 - Infant identifiers survive round-trips through the form.
 - The attendant learns about a duplicate client while filling in the form, not on the final save.
+
+## Amendment (2026-12-01): a typed CPF never takes over another person
+
+### Context
+
+Production defect, present before and after the 2026-11-30 amendment. Typing a CPF that already belongs to *another* person (a client, a coworker, the administrator) in the OS step Cliente (strict or draft), in Triagem or in OS create re-pointed the order to that person **and** overwrote their name with what was typed. The merge of decision 4 renamed the owner too, and every typed phone or address was appended to the owner; screens show the most recent contact, so appending was replacing in practice. An attendant could rename the administrator.
+
+### Decision
+
+**1. One rule, in `accounts/client_identity.py`.** A request never changes the name, CPF or `is_infant` of a Person it found by CPF. Only the order's own client can be edited from the order, and only when it is a `CLIENTE` (an order that the old defect already pointed at an employee no longer renames them).
+
+**2. Without an explicit choice the server refuses.** OS update (strict), pre-triage and OS create answer **409** before writing anything:
+
+```json
+{"error": "CPF já cadastrado para <NOME>. Use o cadastro existente ou corrija o CPF.",
+ "code": "cpf_ja_cadastrado", "person": {"id": 12, "name": "<NOME>"}}
+```
+
+The draft keeps answering 200 and returns the same text as a `cpf_ja_cadastrado` warning. While that warning stands, the draft writes nothing to any client record: the name, phone and address typed next to someone else's CPF belong to neither person until the attendant decides.
+
+**3. The explicit choice links, it does not edit.** `usar_cliente_existente: true` (OS update: inside `cliente` or at the top level; pre-triage and create: top level), or the chosen id equal to the owner's id (`cliente.id` on the OS update, `cliente_id` on pre-triage/create), links the order to the existing person. Their name and CPF stay as they are. A typed phone, e-mail or address is added only when that person has none of that kind, and never to an employee. An id of someone else is not a choice.
+
+**4. The temporary person from triage is merged only by the explicit choice, and only into gaps** (`service_control/client_link.py`, replaces decision 4 of the original ADR). When an order whose client is a temporary person (no CPF, not infant, no login, `CLIENTE`) is linked to the existing owner — strict save or draft, always through `usar_cliente_existente`/the owner's id — the temporary person's latest phone, e-mail and address are copied to the owner only for a kind the owner has none of. Its contacts are no longer moved: moving made the triage phone the owner's most recent one. The temporary person is then deleted only when nothing else references it (another order, a voucher, a complaint, an event participation); otherwise it is left intact with its own contacts. The row lock of decision 4 is kept, now on the temporary person.
+
+**5. The Clientes screen registers or edits; it never does both.**
+- `POST clients/register/` only creates. A CPF that already exists → the same 409 body. It no longer updates anybody.
+- `PUT|PATCH clients/<id>/update/` (new) edits a client by id: name, phone, e-mail, address; an absent field stays as it is. Editing only the phone keeps the e-mail shown (the new contact row carries the untouched value). The CPF is not changed here: the client's own CPF (any format), an empty value or the infant identifier are accepted and ignored; someone else's CPF → 409 `cpf_ja_cadastrado`; any other CPF → 400 `cpf_alterado`, pointing to Editar CPF.
+- `PUT clients/<id>/update-cpf/` (admin) is the only way to change a client's CPF. Someone else's CPF → 409 with the same body (it was a 400 with free text).
+- A client without CPF, or with an infant identifier (`CRIANCA-`/`INFANT-`), is edited the same way without sending a CPF; an empty CPF or the identifier echoed back is not an error. Digits read out of the identifier are not "the client's own CPF".
+- `clients/list/` and `clients/<id>/` add `has_cpf` (a valid 11-digit CPF), `cpf_formatted` (`""` otherwise) and `is_infant`, so the form never derives digits from `CRIANCA-…`. `cpf` still carries the stored value.
+- `clients/list/?search=` also matches a CPF typed with dots, dash, slash or spaces, whole or partial: when the search holds only digits and that punctuation, its digits are matched against the stored CPF too.
+- Employees are never edited through client endpoints: `update/` and `update-cpf/` answer 403 for any non-`CLIENTE` person.
+
+### Consequences
+
+- The attendant sees whose CPF it is and decides: use that client, or fix the CPF.
+- Nobody's identity changes as a side effect of filling in an order.
+- The frontend must handle 409 `cpf_ja_cadastrado` on the strict save, pre-triage, create and Clientes register, and resend with `usar_cliente_existente: true` when the attendant picks the existing client (orders only; the Clientes screen opens the existing client instead).
+- Editing a client stops creating a duplicate person when the CPF field changes.

@@ -154,6 +154,42 @@ class ClientRegisterSerializer(serializers.Serializer):
     )
 
 
+class ClientUpdateSerializer(serializers.Serializer):
+    """Edição de um cliente pelo id: tudo opcional; campo ausente fica como está."""
+
+    nome = serializers.CharField(
+        max_length=255, required=False, allow_blank=True, help_text="Nome completo do cliente"
+    )
+    cpf = serializers.CharField(
+        max_length=40,
+        required=False,
+        allow_blank=True,
+        allow_null=True,
+        help_text=(
+            "Só conferido: o CPF do próprio cliente, vazio ou o identificador de criança "
+            "são aceitos e ignorados. Trocar o CPF é pelo update-cpf."
+        ),
+    )
+    email = serializers.EmailField(required=False, allow_blank=True, allow_null=True)
+    telefone = serializers.CharField(
+        max_length=255, required=False, allow_blank=True, allow_null=True
+    )
+    cep = serializers.CharField(max_length=10, required=False, allow_blank=True, allow_null=True)
+    rua = serializers.CharField(max_length=255, required=False, allow_blank=True, allow_null=True)
+    numero = serializers.CharField(
+        max_length=10, required=False, allow_blank=True, allow_null=True
+    )
+    bairro = serializers.CharField(
+        max_length=255, required=False, allow_blank=True, allow_null=True
+    )
+    cidade = serializers.CharField(
+        max_length=255, required=False, allow_blank=True, allow_null=True
+    )
+    complemento = serializers.CharField(
+        max_length=255, required=False, allow_blank=True, allow_null=True
+    )
+
+
 class ClientSearchSerializer(serializers.Serializer):
     cpf = serializers.CharField(max_length=20, help_text="CPF do cliente para busca")
 
@@ -206,6 +242,12 @@ class ClientSerializer(serializers.Serializer):
     cpf = serializers.CharField(allow_null=True, allow_blank=True)
     is_infant = serializers.BooleanField(
         help_text="Se True, cliente é infantil e CPF é um identificador CRIANCA-xxx"
+    )
+    has_cpf = serializers.BooleanField(
+        help_text="True só com CPF válido de 11 dígitos (falso para criança ou sem CPF)"
+    )
+    cpf_formatted = serializers.CharField(
+        allow_blank=True, help_text="000.000.000-00, ou vazio quando has_cpf é falso"
     )
     email = serializers.CharField()
     phone = serializers.CharField()
