@@ -316,6 +316,33 @@ def _asks_to_receive_payment(data):
     )
 
 
+def _brl_number(value):
+    """1234.5 → "1.234,50" (o "R$" fica no texto da mensagem)."""
+    return f"{Decimal(value):,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+
+
+class _PickupRefused(Exception):
+    """Recusa decidida já com a OS travada: nada foi gravado."""
+
+    def __init__(self, body):
+        super().__init__(body.get("error"))
+        self.body = body
+
+
+PICKUP_PHASES = ("EM_PRODUCAO", "AGUARDANDO_RETIRADA")
+
+
+def _pickup_over_remaining_error(total_paid, current_remaining):
+    return {
+        "error": (
+            f"O valor recebido (R$ {_brl_number(total_paid)}) é maior que o restante atual da OS "
+            f"(R$ {_brl_number(current_remaining)}). Outro pagamento pode ter sido lançado depois "
+            "que a tela abriu: confira o restante e tente de novo."
+        ),
+        "restante_atual": float(current_remaining),
+    }
+
+
 def _pending_balance_fields(order):
     """saldo_pendente (e aviso) para quem finaliza a OS sem receber tudo.
 
@@ -326,7 +353,7 @@ def _pending_balance_fields(order):
     fields = {"saldo_pendente": float(max(balance, Decimal("0")))}
     phase = order.service_order_phase
     if balance > 0 and phase is not None and phase.name == "FINALIZADO":
-        amount = f"{balance:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+        amount = _brl_number(balance)
         fields["aviso"] = (
             f"A OS foi finalizada com saldo de R$ {amount} não recebido. Ele não "
             "entra no caixa: registre o pagamento quando receber ou corrija o total."
@@ -2017,25 +2044,15 @@ class ServiceOrderMarkRetrievedAPIView(APIView):
             if not serializer.is_valid():
                 return _invalid_payload(serializer.errors)
             data = serializer.validated_data
-            voucher_entries_to_redeem = []
+            receive = bool(data.get("receive_remaining_payment"))
+            payment_forms = data.get("payment_forms", []) if receive else []
 
-            if data.get("receive_remaining_payment"):
-                remaining_amount = data.get("remaining_amount") or service_order.remaining_payment or Decimal("0")
-                payment_forms = data.get("payment_forms", [])
-
+            if receive:
                 if not payment_forms:
                     return Response(
                         {"error": "payment_forms é obrigatório quando receive_remaining_payment é True"},
                         status=status.HTTP_400_BAD_REQUEST,
                     )
-
-                total_paid = sum(Decimal(item["amount"]) for item in payment_forms)
-                if total_paid != remaining_amount:
-                    return Response(
-                        {"error": f"Total dos pagamentos ({total_paid}) não corresponde ao valor restante ({remaining_amount})"},
-                        status=status.HTTP_400_BAD_REQUEST,
-                    )
-
                 for item in payment_forms:
                     _, voucher_error = _payment_voucher_id(
                         item["forma_pagamento"], item.get("voucher_id")
@@ -2044,60 +2061,93 @@ class ServiceOrderMarkRetrievedAPIView(APIView):
                         return Response(
                             {"error": voucher_error}, status=status.HTTP_400_BAD_REQUEST
                         )
-
-                # Antes de somar: o lançamento legado leva o valor pago até aqui.
-                current_details = ledger_for_new_entries(service_order)
-                service_order.advance_payment = (service_order.advance_payment or Decimal("0")) + total_paid
-
-                new_entries = [
-                    build_payment_entry(
-                        float(item["amount"]),
-                        item["forma_pagamento"],
-                        "restante",
-                        data=item.get("data"),
-                        parcelas=item.get("parcelas"),
-                        voucher_id=item.get("voucher_id"),
-                    )
-                    for item in payment_forms
-                ]
-                service_order.payment_details = current_details + new_entries
-                service_order.payment_method = append_methods(
-                    service_order.payment_method, new_entries
-                )
-                voucher_entries_to_redeem = new_entries
-
-            service_order.data_retirado = timezone.now()
-            # Retirou: o atraso de retirada acabou; a flag só vale em AGUARDANDO_RETIRADA.
-            service_order.esta_atrasada = False
-
-            # Vendas não precisam de devolução — ir direto para FINALIZADO
-            is_sale = service_order.service_type in ["Compra", "Venda"]
-            all_items_sold = False
-            if service_order.service_type == "Aluguel + Venda":
-                items = service_order.items.select_related("temporary_product").all()
-                all_items_sold = items.exists() and all(
-                    item.temporary_product and item.temporary_product.venda
-                    for item in items
-                )
-
-            if is_sale or all_items_sold:
-                finalizado_phase, _ = ServiceOrderPhase.objects.get_or_create(
-                    name="FINALIZADO", defaults={"created_by": request.user}
-                )
-                service_order.service_order_phase = finalizado_phase
-                service_order.data_finalizado = timezone.localdate()
-                service_order.data_devolvido = timezone.now()
-            else:
-                service_order.service_order_phase = aguardando_devolucao_phase
+            total_paid = sum((Decimal(item["amount"]) for item in payment_forms), Decimal("0"))
 
             try:
                 with transaction.atomic():
+                    # Trava a OS e relê: um pagamento lançado depois que a lista abriu
+                    # (outra aba, outro atendente) já está no livro, e uma retirada
+                    # simultânea da mesma OS não passa duas vezes.
+                    service_order = ServiceOrder.objects.select_for_update().get(id=service_order.id)
+                    phase = service_order.service_order_phase
+                    if phase is None or phase.name not in PICKUP_PHASES:
+                        raise _PickupRefused(
+                            {"error": "A OS mudou de fase enquanto a tela estava aberta. Atualize a lista."}
+                        )
+
+                    voucher_entries_to_redeem = []
+                    if receive:
+                        # O restante sai do livro, nunca do número que a tela mandou:
+                        # confiar no remaining_amount da lista desatualizada gravava
+                        # dinheiro a mais e deixava a OS com restante negativo.
+                        current_remaining = (
+                            Decimal(str(service_order.total_value or 0)) - net_paid(service_order)
+                        ).quantize(Decimal("0.01"))
+                        if total_paid > current_remaining:
+                            raise _PickupRefused(_pickup_over_remaining_error(total_paid, current_remaining))
+
+                        # Abaixo do restante continua valendo o que a tela declarou
+                        # (pagamento parcial na retirada); sem remaining_amount, quita.
+                        expected = data.get("remaining_amount") or current_remaining
+                        if total_paid != expected:
+                            raise _PickupRefused(
+                                {
+                                    "error": f"Total dos pagamentos ({total_paid}) não corresponde ao valor restante ({expected})"
+                                }
+                            )
+
+                        # Antes de somar: o lançamento legado leva o valor pago até aqui.
+                        current_details = ledger_for_new_entries(service_order)
+                        new_entries = [
+                            build_payment_entry(
+                                float(item["amount"]),
+                                item["forma_pagamento"],
+                                "restante",
+                                data=item.get("data"),
+                                parcelas=item.get("parcelas"),
+                                voucher_id=item.get("voucher_id"),
+                            )
+                            for item in payment_forms
+                        ]
+                        service_order.payment_details = current_details + new_entries
+                        service_order.advance_payment = recompute_advance_payment(service_order.payment_details)
+                        service_order.payment_method = append_methods(
+                            service_order.payment_method, new_entries
+                        )
+                        voucher_entries_to_redeem = new_entries
+
+                    service_order.data_retirado = timezone.now()
+                    # Retirou: o atraso de retirada acabou; a flag só vale em AGUARDANDO_RETIRADA.
+                    service_order.esta_atrasada = False
+
+                    # Vendas não precisam de devolução — ir direto para FINALIZADO
+                    is_sale = service_order.service_type in ["Compra", "Venda"]
+                    all_items_sold = False
+                    if service_order.service_type == "Aluguel + Venda":
+                        items = service_order.items.select_related("temporary_product").all()
+                        all_items_sold = items.exists() and all(
+                            item.temporary_product and item.temporary_product.venda
+                            for item in items
+                        )
+
+                    if is_sale or all_items_sold:
+                        finalizado_phase, _ = ServiceOrderPhase.objects.get_or_create(
+                            name="FINALIZADO", defaults={"created_by": request.user}
+                        )
+                        service_order.service_order_phase = finalizado_phase
+                        service_order.data_finalizado = timezone.localdate()
+                        service_order.data_devolvido = timezone.now()
+                    else:
+                        service_order.service_order_phase = aguardando_devolucao_phase
+
                     _redeem_voucher_entries(
                         service_order, voucher_entries_to_redeem, request.user
                     )
                     service_order.save()
             except VoucherError as error:
                 return Response({"error": error.message}, status=error.status_code)
+            except _PickupRefused as refusal:
+                return Response(refusal.body, status=status.HTTP_400_BAD_REQUEST)
 
             return Response(
                 {
