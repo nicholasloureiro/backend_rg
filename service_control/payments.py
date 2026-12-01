@@ -458,7 +458,65 @@ def _valid_incoming(incoming):
     return valid
 
 
-def reconcile_sinal_entries(existing, incoming):
+def _apply_form_item(entry, item, amount):
+    """Valor, forma e parcelas do formulário num lançamento que mantém id e data."""
+    if item["method"] == "voucher":
+        raise PaymentLedgerError(VOUCHER_AS_SINAL_ERROR)
+    entry["amount"] = float(amount)
+    if normalize_payment_method(entry.get("forma_pagamento")) != item["method"]:
+        # Trocada pelo atendente: desfazer a migração não pode trazer a antiga.
+        entry.pop("forma_original", None)
+    entry["forma_pagamento"] = item["method"]
+    if item["method"] != "credito":
+        entry.pop("parcelas", None)
+    elif item["parcelas"]:
+        entry["parcelas"] = int(item["parcelas"])
+    if not entry.get("id"):
+        entry["id"] = str(uuid.uuid4())
+    return entry
+
+
+VOUCHER_AS_SINAL_ERROR = (
+    "Voucher não pode ser lançado como sinal aqui. Use o lançamento de "
+    "pagamento com voucher."
+)
+
+
+def _pool_into_removed(ledger, removed, new_items):
+    """Reaproveita o dia dos sinais que sairiam para o dinheiro que entra no lugar.
+
+    Devolve ({posição: [(valor, item)]}, itens que sobram). Sem isso, o formulário
+    que reenvia o sinal sem id e com outro valor apagava o lançamento antigo e
+    gravava o valor inteiro hoje: o dinheiro mudava de dia. Assim o que já foi
+    recebido fica no dia em que entrou e só a diferença vira lançamento novo.
+    Item com data explícita é respeitado e não entra na conta.
+    """
+    slots = [[index, max(_to_decimal(ledger[index].get("amount")) or Decimal("0"), Decimal("0"))]
+             for index in removed]
+    pooled = {}
+    leftovers = []
+    for item in new_items:
+        if item["method"] == "voucher":
+            raise PaymentLedgerError(VOUCHER_AS_SINAL_ERROR)
+        if item["data"]:
+            leftovers.append(item)
+            continue
+        remaining = item["amount"]
+        for slot in slots:
+            if remaining <= 0:
+                break
+            if slot[1] <= 0:
+                continue
+            take = min(slot[1], remaining)
+            pooled.setdefault(slot[0], []).append((take, item))
+            slot[1] -= take
+            remaining -= take
+        if remaining > 0:
+            leftovers.append({**item, "amount": remaining})
+    return pooled, leftovers
+
+
+def reconcile_sinal_entries(existing, incoming, keep_dates=False):
     """Devolve o livro com o sinal igual ao enviado pelo formulário.
 
     O formulário reenvia o sinal inteiro a cada gravação. Recriar os lançamentos
@@ -471,7 +529,9 @@ def reconcile_sinal_entries(existing, incoming):
       válido: lista vazia nunca apaga o sinal;
     - o que não é sinal nunca é tocado, e um id que pertence a outro tipo de
       lançamento é ignorado (já está no livro; relançar contaria em dobro);
-    - voucher não é dinheiro digitado: não sai, não muda e não entra por aqui.
+    - voucher não é dinheiro digitado: não sai, não muda e não entra por aqui;
+    - keep_dates=True (formulário sem id): o dinheiro novo ocupa antes o lugar,
+      e o dia, dos sinais que sairiam (_pool_into_removed).
     """
     ledger = [copy.deepcopy(entry) for entry in (existing or [])]
     wanted = _valid_incoming(incoming)
@@ -527,6 +587,15 @@ def reconcile_sinal_entries(existing, incoming):
         else:
             matches[position] = item
 
+    pooled = {}
+    if keep_dates:
+        removed = [
+            index
+            for index in sinal_positions
+            if index not in matches and not _is_voucher(ledger[index])
+        ]
+        pooled, new_items = _pool_into_removed(ledger, removed, new_items)
+
     result = []
     for index, entry in enumerate(ledger):
         if not is_sinal(entry):
@@ -536,32 +605,16 @@ def reconcile_sinal_entries(existing, incoming):
             result.append(entry)
             continue
         item = matches.get(index)
-        if item is None:
+        if item is not None:
+            result.append(_apply_form_item(entry, item, item["amount"]))
             continue
-        if item["method"] == "voucher":
-            raise PaymentLedgerError(
-                "Voucher não pode ser lançado como sinal aqui. Use o lançamento de "
-                "pagamento com voucher."
-            )
-        entry["amount"] = float(item["amount"])
-        if normalize_payment_method(entry.get("forma_pagamento")) != item["method"]:
-            # Trocada pelo atendente: desfazer a migração não pode trazer a antiga.
-            entry.pop("forma_original", None)
-        entry["forma_pagamento"] = item["method"]
-        if item["method"] != "credito":
-            entry.pop("parcelas", None)
-        elif item["parcelas"]:
-            entry["parcelas"] = int(item["parcelas"])
-        if not entry.get("id"):
-            entry["id"] = str(uuid.uuid4())
-        result.append(entry)
+        for piece, (amount, pooled_item) in enumerate(pooled.get(index, [])):
+            part = entry if piece == 0 else {**copy.deepcopy(entry), "id": str(uuid.uuid4())}
+            result.append(_apply_form_item(part, pooled_item, amount))
 
     for item in new_items:
         if item["method"] == "voucher":
-            raise PaymentLedgerError(
-                "Voucher não pode ser lançado como sinal aqui. Use o lançamento de "
-                "pagamento com voucher."
-            )
+            raise PaymentLedgerError(VOUCHER_AS_SINAL_ERROR)
         result.append(
             build_payment_entry(
                 item["amount"],
@@ -640,7 +693,30 @@ def _is_paid_summary_echo(ledger, wanted, advance_payment, payment_method):
     return bool(methods) and methods in (ledger_methods, _method_set(payment_method))
 
 
-def reconcile_form_sinal(existing, incoming, advance_payment=None, payment_method=None):
+def legacy_gap_entry(payment_details, advance_payment, payment_method, legacy_date):
+    """Lançamento legado para o valor pago que o livro não registra; None se não falta nada.
+
+    OS paga antes do livro (ou com livro parcial) guarda o pago em advance_payment.
+    Esse dinheiro entrou no dia do pedido, não no dia em que alguém edita a OS.
+    """
+    if advance_payment is None:
+        return None
+    gap = (_to_decimal(advance_payment) or Decimal("0")) - recompute_advance_payment(
+        payment_details
+    )
+    if gap <= 0:
+        return None
+    methods = _method_list(payment_method)
+    entry = build_payment_entry(
+        gap, methods[0] if methods else NOT_INFORMED, "sinal", data=legacy_date
+    )
+    entry["legado"] = True
+    return entry
+
+
+def reconcile_form_sinal(
+    existing, incoming, advance_payment=None, payment_method=None, legacy_date=None
+):
     """reconcile_sinal_entries para o sinal enviado pelo formulário de edição.
 
     O formulário atual (osMappers.js) não lê os lançamentos: mostra o valor pago
@@ -655,6 +731,11 @@ def reconcile_form_sinal(existing, incoming, advance_payment=None, payment_metho
       da linha é sinal. Reenviar o sinal real (mesma forma e valor) segue aceito.
 
     Linhas com id vêm de quem lê payment_details e seguem a conciliação normal.
+
+    Sem id, nenhum dinheiro já recebido muda de dia: o valor pago que o livro não
+    tem (OS de antes do livro) entra como lançamento legado no `legacy_date` (dia
+    do pedido) e o que mudou ocupa o dia dos lançamentos que substitui; só a
+    diferença a mais vira lançamento de hoje.
     """
     ledger = [copy.deepcopy(entry) for entry in (existing or [])]
     wanted = _valid_incoming(incoming)
@@ -664,13 +745,21 @@ def reconcile_form_sinal(existing, incoming, advance_payment=None, payment_metho
     if _is_paid_summary_echo(ledger, wanted, advance_payment, payment_method):
         return ledger
 
-    result = reconcile_sinal_entries(ledger, incoming)
+    gap = legacy_gap_entry(ledger, advance_payment, payment_method, legacy_date)
+    base = ledger + [gap] if gap else ledger
+    if gap and _is_paid_summary_echo(base, wanted, advance_payment, payment_method):
+        return ledger
+
+    result = reconcile_sinal_entries(base, incoming, keep_dates=True)
     ambiguous = any(len(_method_set(item["raw_method"])) > 1 for item in wanted) or any(
         entry.get("tipo") != "sinal" or _is_voucher(entry)
-        for entry in _ledger_entries(ledger)
+        for entry in _ledger_entries(base)
     )
-    if ambiguous and _cash_sinal_amounts(result) != _cash_sinal_amounts(ledger):
+    if ambiguous and _cash_sinal_amounts(result) != _cash_sinal_amounts(base):
         raise PaymentLedgerError(LEGACY_FORM_SINAL_ERROR)
+    if gap and result == base:
+        # Nada mudou: o lançamento legado só entra quando o sinal muda de fato.
+        return ledger
     return result
 
 

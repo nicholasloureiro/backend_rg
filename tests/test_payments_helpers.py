@@ -309,7 +309,14 @@ class TestReconcileFormSinal:
             advance_payment="100.00",
             payment_method="pix",
         )
-        assert [(e["forma_pagamento"], e["amount"]) for e in result] == [("debito", 120.0)]
+        # O que já foi pago fica no lançamento "a" (mesmo id e dia); só os 20 a
+        # mais viram lançamento novo de hoje. Antes, o valor inteiro mudava de dia.
+        assert [(e["forma_pagamento"], e["amount"]) for e in result] == [
+            ("debito", 100.0),
+            ("debito", 20.0),
+        ]
+        assert result[0]["id"] == "a"
+        assert result[0]["data"] == _sinal("a", 100.0)["data"]
 
     def test_new_voucher_row_keeps_the_voucher_message(self):
         with pytest.raises(PaymentLedgerError) as error:

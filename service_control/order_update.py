@@ -274,6 +274,7 @@ def apply_payment_strict(order, pagamento):
                     sinal["pagamentos"],
                     advance_payment=order.advance_payment,
                     payment_method=order.payment_method,
+                    legacy_date=order.order_date,
                 )
             except PaymentLedgerError as error:
                 raise OrderUpdateError(str(error), code="pagamento_recusado") from error
@@ -364,6 +365,7 @@ def apply_payment_draft(order, pagamento):
                     _clean_draft_sinal_items(items),
                     advance_payment=order.advance_payment,
                     payment_method=order.payment_method,
+                    legacy_date=order.order_date,
                 )
             except PaymentLedgerError as error:
                 refuse(str(error))
