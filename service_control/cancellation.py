@@ -6,7 +6,8 @@ fechada. No cancelamento total_value passa a ser o dinheiro que a loja segurou
 total_value_original para relatório e para desfazer o cancelamento.
 
 Contrato, cláusula 3: o dinheiro não volta em espécie, vira crédito por 12 meses;
-cancelando a menos de 30 dias da retirada, a loja retém multa de 50% do total e só
+cancelando a menos de 30 dias da retirada, a loja retém multa (50% do total no
+contrato novo, 30% no anterior: o percentual é da versão do contrato da OS) e só
 o resto vira crédito. Estorno em dinheiro continua possível, mas só por
 administrador.
 """
@@ -17,7 +18,7 @@ from django.db import transaction
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 
-from .models import RefusalReason, ServiceOrder, ServiceOrderPhase
+from .models import ContractTemplate, RefusalReason, ServiceOrder, ServiceOrderPhase
 from .order_update import requester_is_admin
 from .payments import (
     PaymentLedgerError,
@@ -136,7 +137,15 @@ def cancel_preview(order, today):
         "multa_sugerida": _money(terms["fine"]),
         "voucher_sugerido": _money(terms["voucher"]),
         "voucher_expira_em": default_expiry(today),
+        "contrato_versao": terms["contract_version"],
     }
+
+
+def order_contract(order):
+    """Versão do contrato que vale para a OS: a dela, ou a vigente se não tem."""
+    if order.contract_template_id is not None:
+        return order.contract_template
+    return ContractTemplate.objects.filter(is_current=True).first()
 
 
 def clause3_terms(order, paid, today):
@@ -148,7 +157,12 @@ def clause3_terms(order, paid, today):
     paid = max(paid, Decimal("0"))
     total = Decimal(str(order.total_value or 0))
     days = (order.retirada_date - today).days if order.retirada_date else None
-    percent = FINE_PERCENT if days is not None and days < FINE_WINDOW_DAYS else 0
+    contract = order_contract(order)
+    contract_percent = (
+        contract.multa_cancelamento_percentual if contract is not None else FINE_PERCENT
+    )
+    # O prazo de 30 dias é o mesmo nas duas versões do contrato; muda o percentual.
+    percent = contract_percent if days is not None and days < FINE_WINDOW_DAYS else 0
     fine = min((total * percent / 100).quantize(CENTS), paid)
     return {
         "paid": paid,
@@ -157,6 +171,7 @@ def clause3_terms(order, paid, today):
         "percent": percent,
         "fine": fine,
         "voucher": max(paid - fine, Decimal("0")),
+        "contract_version": contract.version if contract is not None else None,
     }
 
 

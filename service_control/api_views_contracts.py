@@ -25,6 +25,7 @@ def serialize_template(t):
         "clauses": t.clauses,
         "declarations": t.declarations,
         "is_current": t.is_current,
+        "multa_cancelamento_percentual": t.multa_cancelamento_percentual,
         "created_by": {"id": t.created_by_id, "name": t.created_by.name} if t.created_by else None,
         "date_created": t.date_created.isoformat() if t.date_created else None,
     }
@@ -41,7 +42,31 @@ def contract_payload(order):
         "title": template.title,
         "clauses": template.clauses,
         "declarations": template.declarations,
+        "multa_cancelamento_percentual": template.multa_cancelamento_percentual,
     }
+
+
+PERCENT_ERROR = "A multa do cancelamento deve ser um número inteiro de 0 a 100."
+
+
+def _fine_percent(data):
+    """(percentual, erro) da multa da cláusula 3; ausente herda o da versão vigente.
+
+    O editor de contrato não tem esse campo: publicar uma versão nova pelo editor
+    não pode mudar a multa sem ninguém ter pedido.
+    """
+    raw = data.get("multa_cancelamento_percentual")
+    if raw is None or raw == "":
+        current = ContractTemplate.objects.filter(is_current=True).first()
+        default = ContractTemplate._meta.get_field("multa_cancelamento_percentual").default
+        return (current.multa_cancelamento_percentual if current else default), None
+    if isinstance(raw, bool):
+        return None, PERCENT_ERROR
+    if isinstance(raw, str) and raw.strip().isdigit():
+        raw = int(raw.strip())
+    if not isinstance(raw, int) or not 0 <= raw <= 100:
+        return None, PERCENT_ERROR
+    return raw, None
 
 
 def _non_empty_str(value):
@@ -70,10 +95,15 @@ def validate_template(data):
     if not isinstance(declarations, list) or not all(_non_empty_str(d) for d in declarations):
         errors["declarations"] = "As declarações devem ser uma lista de textos não vazios."
 
+    percent, percent_error = _fine_percent(data)
+    if percent_error:
+        errors["multa_cancelamento_percentual"] = percent_error
+
     if errors:
         return None, errors
     # Só titulo/texto entram: chaves extras não podem vazar para a impressão.
     return {
+        "multa_cancelamento_percentual": percent,
         "title": title.strip(),
         "clauses": [{"titulo": c["titulo"].strip(), "texto": c["texto"].strip()} for c in clauses],
         "declarations": [d.strip() for d in declarations],

@@ -65,7 +65,7 @@ class TestContractOnOrder:
         assert order.contract_template_id == v1.id
         contrato = _detail(attendant_client, order)["contrato"]
         assert contrato == {"id": v1.id, "version": 1, "title": "V1", "clauses": CLAUSES,
-                            "declarations": ["Li."]}
+                            "declarations": ["Li."], "multa_cancelamento_percentual": 50}
 
     def test_draft_does_not_record(self, attendant_client, order):
         _template(1, True)

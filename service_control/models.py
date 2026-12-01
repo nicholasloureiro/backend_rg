@@ -1,4 +1,5 @@
 from django.core.exceptions import ValidationError
+from django.core.validators import MaxValueValidator
 from django.db import models
 from django.utils import timezone
 
@@ -463,6 +464,14 @@ class ContractTemplate(models.Model):
     clauses = models.JSONField(default=list, help_text="Lista ordenada de {titulo, texto}")
     declarations = models.JSONField(default=list, help_text="Declarações assinadas, em ordem")
     is_current = models.BooleanField(default=False)
+    # Cláusula 3: percentual do total retido como multa na desistência a menos de
+    # 30 dias da retirada. É da versão, não do sistema: a OS assinada no contrato
+    # anterior (30%) não pode ser cobrada pela regra do contrato novo (50%).
+    multa_cancelamento_percentual = models.PositiveSmallIntegerField(
+        default=50,
+        validators=[MaxValueValidator(100)],
+        help_text="Multa da cláusula 3, em % do valor total da locação",
+    )
     created_by = models.ForeignKey(
         Person,
         on_delete=models.SET_NULL,
