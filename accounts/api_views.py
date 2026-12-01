@@ -5,6 +5,7 @@ Views API para o app accounts
 import re
 
 from django.contrib.auth import authenticate
+from django.contrib.auth.models import User
 from django.core.paginator import EmptyPage, Paginator
 from django.db import models, transaction
 from django.shortcuts import get_object_or_404
@@ -370,28 +371,71 @@ class EmployeeListAPIView(APIView):
         return Response(data)
 
 
+ADMIN_ROLE = "ADMINISTRADOR"
+MSG_TOGGLE_ADMIN_ONLY = "Apenas administradores podem ativar ou desativar funcionários."
+MSG_TOGGLE_SELF = "Você não pode desativar a sua própria conta."
+MSG_LAST_ADMIN_DEACTIVATE = (
+    "Não é possível desativar o último administrador ativo. Cadastre ou ative outro administrador antes."
+)
+MSG_LAST_ADMIN_DEMOTE = (
+    "Não é possível tirar o cargo do último administrador ativo. Cadastre ou ative outro administrador antes."
+)
+MSG_ROLE_ADMIN_ONLY = "Apenas administradores podem alterar o cargo de um funcionário."
+
+
+def _is_admin_user(user):
+    person = getattr(user, "person", None)
+    return bool(person and person.person_type and person.person_type.type == ADMIN_ROLE)
+
+
+def _is_last_active_admin(person):
+    """True quando `person` é o único ADMINISTRADOR ativo.
+
+    Trava as contas de administradores ativos (chamar dentro de transaction.atomic):
+    sem isso, dois administradores desativando um ao outro ao mesmo tempo passariam
+    os dois na contagem e a loja ficaria sem ninguém para entrar.
+    """
+    if not person.user_id or not person.person_type or person.person_type.type != ADMIN_ROLE:
+        return False
+    active_admin_ids = set(
+        User.objects.select_for_update(of=("self",))
+        .filter(person__person_type__type=ADMIN_ROLE, is_active=True)
+        .values_list("id", flat=True)
+    )
+    return active_admin_ids <= {person.user_id}
+
+
 class EmployeeToggleStatusAPIView(APIView):
     permission_classes = [IsAuthenticated]
     serializer_class = EmployeeToggleStatusSerializer
 
     def post(self, request):
-        """Ativa/desativa funcionário"""
+        """Ativa/desativa funcionário (só administrador)."""
+        # Antes qualquer funcionário logado desativava qualquer conta, inclusive a da
+        # única administradora, e reativava quem tinha sido desligado.
+        if not _is_admin_user(request.user):
+            return Response({"error": MSG_TOGGLE_ADMIN_ONLY}, status=status.HTTP_403_FORBIDDEN)
         try:
             person_id = request.data.get("person_id")
             new_status = str(request.data.get("active")).lower() in ["true", "1", "on"]
 
-            person = Person.objects.get(id=person_id)
-            if person.user:
+            with transaction.atomic():
+                person = Person.objects.select_related("user", "person_type").get(id=person_id)
+                if not person.user:
+                    return Response(
+                        {"error": "Funcionário não possui usuário associado"},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                if not new_status:
+                    if person.user_id == request.user.id:
+                        return Response({"error": MSG_TOGGLE_SELF}, status=status.HTTP_400_BAD_REQUEST)
+                    if person.user.is_active and _is_last_active_admin(person):
+                        return Response({"error": MSG_LAST_ADMIN_DEACTIVATE}, status=status.HTTP_400_BAD_REQUEST)
                 person.user.is_active = new_status
-                person.user.save()
+                person.user.save(update_fields=["is_active"])
 
-                return Response({"success": True, "active": new_status})
-            else:
-                return Response(
-                    {"error": "Funcionário não possui usuário associado"},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
-        except Person.DoesNotExist:
+            return Response({"success": True, "active": new_status})
+        except (Person.DoesNotExist, ValueError, TypeError):
             return Response(
                 {"error": "Funcionário não encontrado"},
                 status=status.HTTP_404_NOT_FOUND,
@@ -479,13 +523,23 @@ class EmployeeUpdateAPIView(APIView):
             if serializer.validated_data.get("name"):
                 person.name = serializer.validated_data["name"].upper()
 
-            if serializer.validated_data.get("role") and is_admin:
-                new_role = serializer.validated_data["role"]
-                person_type, _ = PersonType.objects.get_or_create(type=new_role)
-                person.person_type = person_type
+            new_role = serializer.validated_data.get("role")
+            role_changes = bool(new_role) and new_role != person.person_type.type
+            # Trocar cargo é só do administrador. Antes o pedido de um atendente era
+            # ignorado em silêncio e a tela dizia "atualizado"; reenviar o próprio
+            # cargo (o formulário manda sempre) continua aceito.
+            if role_changes and not is_admin:
+                return Response({"error": MSG_ROLE_ADMIN_ONLY}, status=status.HTTP_403_FORBIDDEN)
 
-            person.updated_by = request.user
-            person.save()
+            with transaction.atomic():
+                if role_changes:
+                    if person.user and person.user.is_active and _is_last_active_admin(person):
+                        return Response({"error": MSG_LAST_ADMIN_DEMOTE}, status=status.HTTP_400_BAD_REQUEST)
+                    person_type, _ = PersonType.objects.get_or_create(type=new_role)
+                    person.person_type = person_type
+
+                person.updated_by = request.user
+                person.save()
 
             # Atualizar contatos
             # Buscar contato mais recente baseado em date_created
