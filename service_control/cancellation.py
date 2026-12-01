@@ -31,7 +31,7 @@ from .payments import (
     normalize_payment_method,
     recompute_advance_payment,
 )
-from .phases import CANCELLABLE_IF_PAID_PHASES, CANCELLABLE_PHASES, CANCELLED
+from .phases import AWAITING_RETURN, CANCELLABLE_IF_PAID_PHASES, CANCELLABLE_PHASES, CANCELLED
 from .vouchers import clean_text, default_expiry, parse_money, void_cancellation_vouchers
 
 FINE_PERCENT = 50
@@ -52,6 +52,27 @@ CANCELLED_LEDGER_EDIT_ERROR = (
     "OS cancelada: o valor pago já foi acertado no cancelamento. Desfaça o "
     "cancelamento antes de excluir ou alterar o valor deste lançamento."
 )
+
+
+# Depois da retirada o aluguel aconteceu: a conta da cláusula 3 (multa sobre o
+# total, resto em crédito) é de quem desiste antes de usar. Na aba Atrasadas o
+# atendente cancelava e gerava voucher de 50% de um aluguel já usado, e a roupa
+# que não voltou saía da lista de atrasadas.
+PICKED_UP_ADMIN_ONLY_ERROR = (
+    "OS já retirada pelo cliente: só um administrador pode cancelar. Depois da retirada não há "
+    "crédito automático da cláusula 3; o administrador informa o voucher, se houver."
+)
+
+
+def is_picked_up(order):
+    """O cliente já levou a roupa: data de retirada gravada ou aguardando devolução."""
+    phase = order.service_order_phase.name if order.service_order_phase else None
+    return order.data_retirado is not None or phase == AWAITING_RETURN
+
+
+def _check_pickup(order, user):
+    if is_picked_up(order) and not requester_is_admin(user):
+        raise CancellationError(PICKED_UP_ADMIN_ONLY_ERROR, status_code=403)
 
 
 class CancellationError(Exception):
@@ -119,16 +140,19 @@ def _parse_bool(raw, default):
     return bool(raw)
 
 
-def cancel_preview(order, today):
+def cancel_preview(order, today, user=None):
     """Sugestão da cláusula 3 para a tela de cancelamento; não grava nada.
 
-    OS que o cancel/ recusaria (já cancelada, fase errada, sem pagamento) levanta
-    CancellationError: uma sugestão de multa para ela só confunde a tela.
+    OS que o cancel/ recusaria (já cancelada, fase errada, sem pagamento, já
+    retirada para quem não é administrador) levanta CancellationError: uma
+    sugestão de multa para ela só confunde a tela.
     """
     paid = net_paid(order)
     _check_phase(order, paid)
+    _check_pickup(order, user)
     terms = clause3_terms(order, paid, today)
     return {
+        "ja_retirada": terms["picked_up"],
         "valor_pago": _money(terms["paid"]),
         "total_value": _money(terms["total"]),
         "retirada_date": order.retirada_date,
@@ -164,7 +188,13 @@ def clause3_terms(order, paid, today):
     # O prazo de 30 dias é o mesmo nas duas versões do contrato; muda o percentual.
     percent = contract_percent if days is not None and days < FINE_WINDOW_DAYS else 0
     fine = min((total * percent / 100).quantize(CENTS), paid)
+    picked_up = is_picked_up(order)
+    if picked_up:
+        # Aluguel já usado: nada vira crédito por padrão, a loja retém o que
+        # recebeu. Voucher só se o administrador informar o valor.
+        fine = paid
     return {
+        "picked_up": picked_up,
         "paid": paid,
         "total": total,
         "days": days,
@@ -267,6 +297,7 @@ def cancel_order(order_id, data, user, today=None, issue_voucher=None):
         )
         paid = net_paid(order)
         _check_phase(order, paid)
+        _check_pickup(order, user)
         reason = _cancellation_reason(data.get("reason_id"))
         justification = _parse_text(data.get("justification"), "Justificativa") or None
         paid_for_refund = max(paid, Decimal("0"))

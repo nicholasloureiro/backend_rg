@@ -67,7 +67,7 @@ class ServiceOrderCancelPreviewAPIView(APIView):
             ServiceOrder.objects.select_related("service_order_phase"), id=order_id
         )
         try:
-            preview = cancel_preview(order, timezone.localdate())
+            preview = cancel_preview(order, timezone.localdate(), request.user)
         except CancellationError as error:
             return Response({"error": error.message}, status=error.status_code)
         return Response(preview, status=status.HTTP_200_OK)
