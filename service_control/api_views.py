@@ -713,7 +713,10 @@ class ServiceOrderCreateAPIView(APIView):
     `cliente.id` igual ao do dono. Com a escolha, a OS passa a ser do dono do CPF, cujo nome e CPF
     não mudam; telefone, e-mail e endereço digitados (ou da pessoa temporária da triagem) só
     preenchem um tipo de dado que ele não tem. A pessoa temporária só é apagada quando nada mais
-    aponta para ela. No rascunho (?draft=true) o conflito vira aviso `cpf_ja_cadastrado`.""",
+    aponta para ela. No rascunho (?draft=true) o conflito vira aviso `cpf_ja_cadastrado`.
+    No rascunho, um CPF novo diferente do de um cliente que já tem CPF vira aviso `cpf_alterado`
+    e não grava nome, contatos nem endereço no cliente atual (o salvamento final cria o novo
+    cadastro e move só esta OS).""",
     request=FrontendServiceOrderUpdateSerializer,
     responses={
         200: {
@@ -1238,13 +1241,40 @@ class ServiceOrderUpdateAPIView(APIView):
                 elif dono and not escolheu_dono:
                     warnings.append(cpf_taken_warning(dono))
 
+                # Um CPF novo, diferente do de um cliente que já tem CPF, é outra
+                # pessoa: o salvamento final cria um cadastro para ele e move só
+                # esta OS. Gravar agora o nome e o telefone digitados no cliente
+                # atual o renomearia em todas as outras OS e contratos dele.
+                cpf_atual = renter.cpf or ""
+                outra_pessoa_nova = (
+                    cpf_valido
+                    and not dono
+                    and bool(cpf_atual)
+                    and not renter.is_infant
+                    and normalize_cpf(cpf_atual) != cpf_limpo
+                )
+                if outra_pessoa_nova:
+                    warnings.append(
+                        {
+                            "code": "cpf_alterado",
+                            "field": "cpf",
+                            "message": (
+                                f"CPF diferente do cadastro de {renter.name}. O rascunho não "
+                                "alterou o nome nem os contatos desse cliente; ao finalizar, a "
+                                "OS passa para um novo cadastro com esse CPF. Se é o mesmo "
+                                "cliente, corrija o CPF."
+                            ),
+                        }
+                    )
+
                 if escolheu_dono:
                     link_order_to_existing(service_order, dono, request.user)
                     renter = dono
                 # Nome, telefone e endereço digitados ao lado do CPF de outra
-                # pessoa são dela, não do cadastro atual: até o atendente decidir,
-                # o rascunho não grava nenhum dos dois.
-                aguardando_decisao = bool(dono) and not escolheu_dono
+                # pessoa são dela, não do cadastro atual: até o atendente decidir
+                # (ou finalizar, no caso de um CPF novo), o rascunho não grava
+                # nenhum deles.
+                aguardando_decisao = (bool(dono) and not escolheu_dono) or outra_pessoa_nova
                 cadastro_travado = escolheu_dono or not is_client(renter)
 
                 if not aguardando_decisao and not cadastro_travado:
