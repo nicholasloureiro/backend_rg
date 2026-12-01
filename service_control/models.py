@@ -397,3 +397,79 @@ class VoucherUsage(BaseModel):
 
     def __str__(self):
         return f"{self.voucher.code} - OS {self.service_order_id}: {self.amount}"
+
+
+class Complaint(BaseModel):
+    KIND_CHOICES = [
+        ("ERRO", "Erro"),
+        ("RECLAMACAO", "Reclamação"),
+    ]
+
+    date = models.DateField(default=timezone.localdate, db_index=True)
+    kind = models.CharField(max_length=20, choices=KIND_CHOICES)
+    employee = models.ForeignKey(
+        Person,
+        on_delete=models.SET_NULL,
+        related_name="complaints_as_employee",
+        null=True,
+        blank=True,
+    )
+    relato = models.TextField()
+    solucao = models.TextField(blank=True, default="")
+    service_order = models.ForeignKey(
+        ServiceOrder,
+        on_delete=models.SET_NULL,
+        related_name="complaints",
+        null=True,
+        blank=True,
+    )
+    client = models.ForeignKey(
+        Person,
+        on_delete=models.SET_NULL,
+        related_name="complaints_as_client",
+        null=True,
+        blank=True,
+    )
+
+    class Meta:
+        db_table = "complaints"
+        ordering = ["-date", "-id"]
+
+    def __str__(self):
+        return f"{self.get_kind_display()} em {self.date}"
+
+
+class ContractTemplate(models.Model):
+    """Texto do contrato impresso na OS.
+
+    Versões são imutáveis: a OS guarda a versão que o cliente assinou, então
+    editar o contrato cria uma versão nova que passa a ser a vigente.
+    """
+
+    version = models.PositiveIntegerField(unique=True)
+    title = models.CharField(max_length=255)
+    clauses = models.JSONField(default=list, help_text="Lista ordenada de {titulo, texto}")
+    declarations = models.JSONField(default=list, help_text="Declarações assinadas, em ordem")
+    is_current = models.BooleanField(default=False)
+    created_by = models.ForeignKey(
+        Person,
+        on_delete=models.SET_NULL,
+        related_name="contract_templates_created",
+        null=True,
+        blank=True,
+    )
+    date_created = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "contract_templates"
+        ordering = ["-version"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["is_current"],
+                condition=models.Q(is_current=True),
+                name="unique_current_contract_template",
+            )
+        ]
+
+    def __str__(self):
+        return f"{self.title} v{self.version}"

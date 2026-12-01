@@ -20,18 +20,18 @@ from .api_views import (
     ServiceOrderCreateAPIView,
     ServiceOrderDashboardAPIView,
     ServiceOrderDetailAPIView,
+    ServiceOrderFinanceSummaryAPIView,
     ServiceOrderListAPIView,
     ServiceOrderListByClientAPIView,
     ServiceOrderListByPhaseAPIView,
     ServiceOrderListByPhaseV2APIView,
-    ServiceOrderPhaseCountsAPIView,
-    ServiceOrderFinanceSummaryAPIView,
     ServiceOrderMarkPaidAPIView,
     ServiceOrderMarkReadyAPIView,
     ServiceOrderMarkRetrievedAPIView,
+    ServiceOrderPaymentEntryAPIView,
+    ServiceOrderPhaseCountsAPIView,
     ServiceOrderPlanilhaAPIView,
     ServiceOrderPreTriageAPIView,
-    ServiceOrderPaymentEntryAPIView,
     ServiceOrderRefundAPIView,
     ServiceOrderRefuseAPIView,
     ServiceOrderReturnToPendingAPIView,
@@ -40,15 +40,25 @@ from .api_views import (
     VirtualServiceOrderDeleteAPIView,
 )
 from .api_views_cancel import ServiceOrderCancelAPIView, ServiceOrderCancelPreviewAPIView
-from .api_views_vouchers import (
-    ClientVouchersAPIView,
-    VoucherDetailAPIView,
-    VoucherListCreateAPIView,
+from .api_views_complaints import (
+    ComplaintDetailAPIView,
+    ComplaintListCreateAPIView,
+    ComplaintSummaryAPIView,
+)
+from .api_views_contracts import (
+    ContractTemplateCurrentAPIView,
+    ContractTemplateDetailAPIView,
+    ContractTemplateListCreateAPIView,
 )
 from .api_views_reasons import (
     ReasonDetailAPIView,
     ReasonListCreateAPIView,
     ReasonSummaryAPIView,
+)
+from .api_views_vouchers import (
+    ClientVouchersAPIView,
+    VoucherDetailAPIView,
+    VoucherListCreateAPIView,
 )
 
 urlpatterns = [
@@ -263,5 +273,37 @@ urlpatterns = [
         "service-orders/finance/",
         ServiceOrderFinanceSummaryAPIView.as_view(),
         name="api_service_order_finance_summary",
+    ),
+    # Erros e reclamações
+    path(
+        "complaints/",
+        ComplaintListCreateAPIView.as_view(),
+        name="api_complaint_list_create",
+    ),
+    path(
+        "complaints/summary/",
+        ComplaintSummaryAPIView.as_view(),
+        name="api_complaint_summary",
+    ),
+    path(
+        "complaints/<int:complaint_id>/",
+        ComplaintDetailAPIView.as_view(),
+        name="api_complaint_detail",
+    ),
+    # Modelos de contrato
+    path(
+        "contracts/",
+        ContractTemplateListCreateAPIView.as_view(),
+        name="api_contract_template_list_create",
+    ),
+    path(
+        "contracts/current/",
+        ContractTemplateCurrentAPIView.as_view(),
+        name="api_contract_template_current",
+    ),
+    path(
+        "contracts/<int:template_id>/",
+        ContractTemplateDetailAPIView.as_view(),
+        name="api_contract_template_detail",
     ),
 ]
