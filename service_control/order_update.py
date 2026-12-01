@@ -5,6 +5,7 @@ mesmo erro em aviso. Por isso cada regra levanta OrderUpdateError com um `code`
 estável, e quem chama decide se é 4xx ou warning.
 """
 
+import copy
 from decimal import Decimal
 
 from accounts.models import Person
@@ -44,6 +45,33 @@ CANCELLED_TOTAL_ERROR = (
     "OS cancelada: o valor total é o valor retido no cancelamento e não pode ser "
     "alterado na edição. Para mudar o valor da venda, desfaça o cancelamento."
 )
+
+
+CANCELLED_PAYMENT_ERROR = (
+    "OS cancelada: o valor pago já foi acertado no cancelamento. Desfaça o "
+    "cancelamento antes de alterar o sinal ou os pagamentos da OS."
+)
+
+
+def _is_cancelled(order):
+    phase = order.service_order_phase
+    return phase is not None and phase.name == CANCELLED
+
+
+def _frozen_money(order):
+    """O que não pode mudar no livro de uma OS cancelada: valor e dia de cada lançamento.
+
+    O voucher do cancelamento saiu do valor pago naquele momento; mudar valor ou
+    dia de um lançamento (ou criar/apagar um) descasaria caixa, multa e crédito.
+    Trocar só a forma de um lançamento não mexe em dinheiro e segue permitido,
+    como no PATCH do lançamento.
+    """
+    entries = tuple(
+        (str(entry.get("id")), entry.get("tipo"), to_amount(entry.get("amount")), entry.get("data"))
+        for entry in (order.payment_details or [])
+        if isinstance(entry, dict)
+    )
+    return entries, to_amount(order.advance_payment or 0)
 
 
 def _changes_cancelled_total(order, new_total):
@@ -230,6 +258,7 @@ def sync_paid_from_ledger(order, legacy_sinal_total=None, fallback_method=None):
 
 def apply_payment_strict(order, pagamento):
     """pagamento já validado pelo serializer. Erros de regra viram OrderUpdateError."""
+    frozen = _frozen_money(order) if _is_cancelled(order) else None
     if pagamento.get("total") is not None:
         if _changes_cancelled_total(order, pagamento["total"]):
             raise OrderUpdateError(CANCELLED_TOTAL_ERROR, code="total_os_cancelada")
@@ -255,6 +284,8 @@ def apply_payment_strict(order, pagamento):
     sync_paid_from_ledger(
         order, legacy_sinal_total, fallback_method=pagamento.get("forma_pagamento")
     )
+    if frozen is not None and _frozen_money(order) != frozen:
+        raise OrderUpdateError(CANCELLED_PAYMENT_ERROR, code="pagamento_os_cancelada")
 
 
 def _clean_draft_parcelas(raw):
@@ -301,6 +332,13 @@ def apply_payment_draft(order, pagamento):
     if not isinstance(pagamento, dict):
         return warnings
 
+    frozen = _frozen_money(order) if _is_cancelled(order) else None
+    frozen_fields = (
+        copy.deepcopy(order.payment_details),
+        order.advance_payment,
+        order.payment_method,
+    )
+
     raw_total = pagamento.get("total")
     if raw_total not in (None, ""):
         total = to_amount(raw_total)
@@ -336,4 +374,10 @@ def apply_payment_draft(order, pagamento):
                 refuse()
 
     sync_paid_from_ledger(order, legacy_sinal_total)
+    if frozen is not None and _frozen_money(order) != frozen:
+        # Rascunho não falha: o dinheiro volta ao que era e o aviso explica por quê.
+        order.payment_details, order.advance_payment, order.payment_method = frozen_fields
+        warnings.append(
+            OrderUpdateError(CANCELLED_PAYMENT_ERROR, code="pagamento_os_cancelada").as_warning()
+        )
     return warnings
