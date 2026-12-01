@@ -1,6 +1,6 @@
 """Vouchers: planilha de créditos (admin) e vouchers do cliente para o caixa."""
 
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 
 from django.core.paginator import EmptyPage, Paginator
 from django.db import models, transaction
@@ -19,7 +19,15 @@ from accounts.utils import normalize_cpf
 
 from .models import ServiceOrder, Voucher, VoucherUsage
 from .order_update import requester_is_admin
-from .vouchers import EXPIRED, VoucherError, issue_voucher, voucher_payload
+from .vouchers import (
+    EXPIRED,
+    MAX_VOUCHER_AMOUNT,
+    VoucherError,
+    clean_text,
+    issue_voucher,
+    parse_money,
+    voucher_payload,
+)
 
 ADMIN_ONLY = "Apenas administradores podem gerenciar vouchers."
 DEFAULT_PAGE_SIZE = 20
@@ -73,10 +81,17 @@ def _filter_status(vouchers, wanted, today):
 
 
 def _totals(vouchers, today):
-    """emitido: tudo que não foi cancelado; saldo: o que ainda pode ser usado hoje."""
+    """emitido: o crédito que existiu de fato; saldo: o que ainda pode ser usado hoje.
+
+    Voucher cancelado conta em emitido só pelo que já tinha sido usado: esse uso
+    segue em utilizado, e sem ele emitido − utilizado deixaria de bater.
+    """
     issued = vouchers.exclude(status=Voucher.STATUS_CANCELADO).aggregate(
         total=models.Sum("amount")
-    )["total"]
+    )["total"] or Decimal("0")
+    issued += VoucherUsage.objects.filter(
+        voucher__in=vouchers.filter(status=Voucher.STATUS_CANCELADO)
+    ).aggregate(total=models.Sum("amount"))["total"] or Decimal("0")
     used = VoucherUsage.objects.filter(voucher__in=vouchers).aggregate(
         total=models.Sum("amount")
     )["total"]
@@ -172,8 +187,13 @@ class VoucherListCreateAPIView(APIView):
         data = request.data if isinstance(request.data, dict) else {}
         today = timezone.localdate()
 
+        try:
+            client_name = clean_text(data.get("client_name"))
+            notes = clean_text(data.get("notes"))
+        except ValueError:
+            return _bad("Nome do cliente e observações devem ser texto.")
+
         client = None
-        client_name = (data.get("client_name") or "").strip()
         if data.get("client_id") not in (None, ""):
             try:
                 client = Person.objects.filter(id=int(data["client_id"])).first()
@@ -188,11 +208,15 @@ class VoucherListCreateAPIView(APIView):
             return _bad("Nome do cliente muito longo.")
 
         raw_amount = data.get("amount")
-        try:
-            amount = Decimal(str(raw_amount)).quantize(Decimal("0.01"))
-        except (InvalidOperation, TypeError, ValueError):
-            amount = None
-        if isinstance(raw_amount, bool) or amount is None or not amount.is_finite() or amount <= 0:
+        amount = parse_money(raw_amount)
+        if amount is None and raw_amount not in (None, ""):
+            try:
+                too_big = abs(float(str(raw_amount))) > MAX_VOUCHER_AMOUNT
+            except (TypeError, ValueError):
+                too_big = False
+            if too_big:
+                return _bad(f"Valor do voucher deve ser no máximo R$ {MAX_VOUCHER_AMOUNT}.")
+        if amount is None or amount <= 0:
             return _bad("Valor do voucher deve ser maior que zero.")
 
         origin = str(data.get("origin") or Voucher.ORIGIN_MANUAL).strip().upper()
@@ -221,7 +245,7 @@ class VoucherListCreateAPIView(APIView):
                     client=client,
                     client_name=client_name,
                     origin_order=origin_order,
-                    notes=(data.get("notes") or "").strip(),
+                    notes=notes,
                     expires_at=expires_at,
                     user=request.user,
                 )
@@ -260,7 +284,10 @@ class VoucherDetailAPIView(APIView):
                     return _bad(error)
                 voucher.expires_at = expires_at
             if "notes" in data:
-                voucher.notes = (data.get("notes") or "").strip()
+                try:
+                    voucher.notes = clean_text(data.get("notes"))
+                except ValueError:
+                    return _bad("Observações devem ser texto.")
             if data.get("status"):
                 voucher.status = Voucher.STATUS_CANCELADO
                 voucher.balance = Decimal("0")

@@ -11,7 +11,7 @@ o resto vira crédito. Estorno em dinheiro continua possível, mas só por
 administrador.
 """
 
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 
 from django.db import transaction
 from django.shortcuts import get_object_or_404
@@ -31,7 +31,7 @@ from .payments import (
     recompute_advance_payment,
 )
 from .phases import CANCELLABLE_IF_PAID_PHASES, CANCELLABLE_PHASES, CANCELLED
-from .vouchers import default_expiry, void_cancellation_vouchers
+from .vouchers import clean_text, default_expiry, parse_money, void_cancellation_vouchers
 
 FINE_PERCENT = 50
 FINE_WINDOW_DAYS = 30
@@ -57,27 +57,40 @@ def _parse_amount(raw, field_label):
     """Decimal >= 0 a partir do que veio no payload; None quando ausente."""
     if raw is None or raw == "":
         return None
-    if isinstance(raw, bool):
+    amount = parse_money(raw)
+    if amount is None:
         raise CancellationError(f"{field_label} inválido.")
-    try:
-        amount = Decimal(str(raw))
-    except (InvalidOperation, TypeError, ValueError):
-        raise CancellationError(f"{field_label} inválido.") from None
-    if not amount.is_finite() or amount < 0:
+    if amount < 0:
         raise CancellationError(f"{field_label} não pode ser negativo.")
-    return amount.quantize(CENTS)
+    return amount
+
+
+def _parse_text(raw, field_label):
+    try:
+        return clean_text(raw)
+    except ValueError:
+        raise CancellationError(f"{field_label} deve ser texto.") from None
 
 
 def _parse_bool(raw, default):
     if raw is None:
         return default
     if isinstance(raw, str):
-        return raw.strip().lower() not in ("false", "0", "nao", "não", "")
+        value = raw.strip().lower()
+        # Campo vazio é campo não preenchido: vale o padrão, não "não".
+        if not value:
+            return default
+        return value not in ("false", "0", "nao", "não")
     return bool(raw)
 
 
 def cancel_preview(order, today):
-    """Sugestão da cláusula 3 para a tela de cancelamento; não grava nada."""
+    """Sugestão da cláusula 3 para a tela de cancelamento; não grava nada.
+
+    OS que o cancel/ recusaria (já cancelada, fase errada, sem pagamento) levanta
+    CancellationError: uma sugestão de multa para ela só confunde a tela.
+    """
+    _check_phase(order, net_paid(order))
     paid = max(net_paid(order), Decimal("0"))
     total = Decimal(str(order.total_value or 0))
     days = (order.retirada_date - today).days if order.retirada_date else None
@@ -140,7 +153,10 @@ def _parse_estorno(raw, user, paid):
         raise CancellationError(
             "Apenas administradores podem lançar estorno no cancelamento.", status_code=403
         )
-    method = normalize_payment_method(raw.get("forma_pagamento"))
+    raw_method = raw.get("forma_pagamento")
+    if raw_method is not None and not isinstance(raw_method, str):
+        raise CancellationError("Forma de pagamento do estorno inválida.")
+    method = normalize_payment_method(raw_method)
     if not method:
         raise CancellationError("Informe a forma de pagamento do estorno.")
     if method == "voucher":
@@ -152,7 +168,7 @@ def _parse_estorno(raw, user, paid):
         raise CancellationError(
             f"Valor do estorno (R$ {amount}) maior que o valor pago (R$ {paid})."
         )
-    motivo = (raw.get("motivo") or "").strip() or "Cancelamento da OS"
+    motivo = _parse_text(raw.get("motivo"), "Motivo do estorno") or "Cancelamento da OS"
     return amount, method, data, motivo
 
 
@@ -164,14 +180,18 @@ def cancel_order(order_id, data, user, today=None, issue_voucher=None):
     """
     today = today or timezone.localdate()
     with transaction.atomic():
+        # of=("self",): a fase é FK anulável (LEFT OUTER JOIN) e o Postgres recusa
+        # FOR UPDATE no lado anulável do join. Trava só a OS; a fase é só lida.
         order = get_object_or_404(
-            ServiceOrder.objects.select_for_update().select_related("service_order_phase"),
+            ServiceOrder.objects.select_for_update(of=("self",)).select_related(
+                "service_order_phase"
+            ),
             id=order_id,
         )
         paid = net_paid(order)
         _check_phase(order, paid)
         reason = _cancellation_reason(data.get("reason_id"))
-        justification = (data.get("justification") or "").strip() or None
+        justification = _parse_text(data.get("justification"), "Justificativa") or None
         paid_for_refund = max(paid, Decimal("0"))
         estorno, method, estorno_date, motivo = _parse_estorno(
             data.get("estorno"), user, paid_for_refund

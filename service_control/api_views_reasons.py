@@ -17,6 +17,8 @@ from .order_update import requester_is_admin
 KINDS = {choice for choice, _ in RefusalReason.KIND_CHOICES}
 ADMIN_ONLY = "Apenas administradores podem alterar motivos."
 NAME_MAX = RefusalReason._meta.get_field("name").max_length
+# PositiveIntegerField é integer de 32 bits no Postgres: acima disso é DataError (500).
+SORT_ORDER_MAX = 2147483647
 
 
 def reason_payload(reason):
@@ -30,7 +32,7 @@ def reason_payload(reason):
 
 
 def _ordered(queryset):
-    return queryset.order_by("kind", "sort_order", "name", "id")
+    return queryset.order_by("sort_order", "name", "id")
 
 
 def _forbidden():
@@ -54,10 +56,12 @@ def _clean_name(raw):
 def _clean_sort_order(raw):
     try:
         value = int(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None, "Ordem deve ser um número inteiro."
     if value < 0 or isinstance(raw, bool):
         return None, "Ordem deve ser um número inteiro maior ou igual a zero."
+    if value > SORT_ORDER_MAX:
+        return None, f"Ordem deve ser no máximo {SORT_ORDER_MAX}."
     return value, None
 
 

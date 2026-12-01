@@ -60,5 +60,11 @@ class ServiceOrderCancelPreviewAPIView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, order_id):
-        order = get_object_or_404(ServiceOrder, id=order_id)
-        return Response(cancel_preview(order, timezone.localdate()), status=status.HTTP_200_OK)
+        order = get_object_or_404(
+            ServiceOrder.objects.select_related("service_order_phase"), id=order_id
+        )
+        try:
+            preview = cancel_preview(order, timezone.localdate())
+        except CancellationError as error:
+            return Response({"error": error.message}, status=error.status_code)
+        return Response(preview, status=status.HTTP_200_OK)

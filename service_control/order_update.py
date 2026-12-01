@@ -20,6 +20,7 @@ from .payments import (
     reconcile_form_sinal,
     to_amount,
 )
+from .phases import CANCELLED
 
 ADMIN_TYPE = "ADMINISTRADOR"
 PARTNERSHIP_TYPES = tuple(
@@ -37,6 +38,24 @@ class OrderUpdateError(Exception):
 
     def as_warning(self):
         return {"code": self.code, "message": self.message}
+
+
+CANCELLED_TOTAL_ERROR = (
+    "OS cancelada: o valor total é o valor retido no cancelamento e não pode ser "
+    "alterado na edição. Para mudar o valor da venda, desfaça o cancelamento."
+)
+
+
+def _changes_cancelled_total(order, new_total):
+    """Na CANCELADA total_value = dinheiro retido (pago − estorno), e o crédito
+    emitido sai dessa conta. O formulário de edição manda o valor da venda;
+    aceitá-lo contaria a venda inteira como vendida com o voucher ainda vivo.
+    """
+    phase = order.service_order_phase
+    if phase is None or phase.name != CANCELLED:
+        return False
+    current = Decimal(str(order.total_value or 0)).quantize(Decimal("0.01"))
+    return Decimal(str(new_total)).quantize(Decimal("0.01")) != current
 
 
 def requester_is_admin(user):
@@ -175,6 +194,8 @@ def sync_paid_from_ledger(order, legacy_sinal_total=None, fallback_method=None):
 def apply_payment_strict(order, pagamento):
     """pagamento já validado pelo serializer. Erros de regra viram OrderUpdateError."""
     if pagamento.get("total") is not None:
+        if _changes_cancelled_total(order, pagamento["total"]):
+            raise OrderUpdateError(CANCELLED_TOTAL_ERROR, code="total_os_cancelada")
         order.total_value = pagamento["total"]
 
     legacy_sinal_total = None
@@ -248,6 +269,12 @@ def apply_payment_draft(order, pagamento):
         total = to_amount(raw_total)
         if total is None or total < 0:
             refuse()
+        elif _changes_cancelled_total(order, total):
+            cancelled_total = OrderUpdateError(
+                CANCELLED_TOTAL_ERROR, code="total_os_cancelada"
+            ).as_warning()
+            if cancelled_total not in warnings:
+                warnings.append(cancelled_total)
         else:
             order.total_value = total
 

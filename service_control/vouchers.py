@@ -11,7 +11,7 @@ vezes. Quem chama abre a transação.
 import calendar
 import secrets
 from datetime import date
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 
 from django.db.models import Sum
 
@@ -23,6 +23,41 @@ CODE_PREFIX = "VC"
 CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 CODE_LENGTH = 8
 EXPIRED = "EXPIRADO"
+CENTS = Decimal("0.01")
+
+
+def _column_max(field):
+    return Decimal(10) ** (field.max_digits - field.decimal_places) - CENTS
+
+
+# Maior valor que cabe na coluna (DecimalField 10,2): acima disso o Postgres
+# recusa com DataError, que viraria 500 em vez de 400.
+MAX_VOUCHER_AMOUNT = _column_max(Voucher._meta.get_field("amount"))
+
+
+def parse_money(raw):
+    """Decimal em centavos ou None quando ilegível, infinito, NaN ou grande demais.
+
+    Recusa antes do quantize: Decimal("1e400").quantize estoura InvalidOperation.
+    """
+    if isinstance(raw, bool) or not isinstance(raw, (int, float, str, Decimal)):
+        return None
+    try:
+        amount = Decimal(str(raw).strip())
+    except (InvalidOperation, ValueError):
+        return None
+    if not amount.is_finite() or abs(amount) > MAX_VOUCHER_AMOUNT:
+        return None
+    return amount.quantize(CENTS)
+
+
+def clean_text(raw):
+    """Texto sem espaços nas pontas; None (sem valor) vira ""; não texto → ValueError."""
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        raise ValueError(raw)
+    return raw.strip()
 
 
 class VoucherError(Exception):

@@ -229,9 +229,13 @@ def _payment_voucher_id(forma, raw_voucher_id):
     if isinstance(raw_voucher_id, bool):
         return None, "voucher_id inválido."
     try:
-        return int(raw_voucher_id), None
-    except (TypeError, ValueError):
+        voucher_id = int(raw_voucher_id)
+    except (TypeError, ValueError, OverflowError):
         return None, "voucher_id inválido."
+    # id é bigint: fora dessa faixa o banco estoura antes de responder "não encontrado".
+    if not 0 < voucher_id < 2**63:
+        return None, "voucher_id inválido."
+    return voucher_id, None
 
 
 def _redeem_voucher_entries(order, entries, user):
@@ -4385,6 +4389,21 @@ class ServiceOrderChangePhaseAPIView(APIView):
                     status=status.HTTP_400_BAD_REQUEST,
                 )
             leaving_cancelled = old_phase_name == CANCELLED and target_phase_name != CANCELLED
+            if leaving_cancelled and target_phase_name == "RECUSADA":
+                # Mesma regra do refuse/: RECUSADA com dinheiro recebido é a
+                # recusa paga que o cancelamento veio substituir.
+                paid = net_paid(service_order)
+                if paid > 0:
+                    return Response(
+                        {
+                            "error": (
+                                f"Esta OS tem pagamento registrado (R$ {paid}) e não "
+                                "pode ir para RECUSADA. Mantenha-a CANCELADA ou volte "
+                                "para uma fase em andamento."
+                            )
+                        },
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
 
             # Limpar campos de timestamp relevantes quando voltando de fase
             if target_phase_name in ["PENDENTE"]:
