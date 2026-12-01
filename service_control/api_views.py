@@ -2426,7 +2426,10 @@ class ServiceOrderDashboardAPIView(APIView):
         try:
             atendente_id = int(atendente_id) if atendente_id else None
         except ValueError:
-            raise ValueError("atendente_id inválido. Use o id numérico do atendente.") from None
+            atendente_id = -1
+        # id é bigint: fora da faixa o banco estoura em vez de não achar ninguém.
+        if atendente_id is not None and not 0 < atendente_id < 2**63:
+            raise ValueError("atendente_id inválido. Use o id numérico do atendente.")
         tipo_cliente = request.query_params.get("tipo_cliente")
         forma_pagamento = request.query_params.get("forma_pagamento")
         canal_origem = request.query_params.get("canal_origem")
@@ -4505,7 +4508,8 @@ class ServiceOrderChangePhaseAPIView(APIView):
                     status=status.HTTP_403_FORBIDDEN,
                 )
 
-            target_phase_name = request.data.get("target_phase", "").strip()
+            raw_target = request.data.get("target_phase")
+            target_phase_name = raw_target.strip() if isinstance(raw_target, str) else ""
             if not target_phase_name:
                 return Response(
                     {"error": "target_phase é obrigatório."},
@@ -4969,6 +4973,17 @@ class ServiceOrderPlanilhaAPIView(APIView):
         try:
             start_date = request.GET.get("start_date")
             end_date = request.GET.get("end_date")
+            # As datas também filtram o banco: texto ilegível estourava no ORM (500).
+            for key, raw_date in (("start_date", start_date), ("end_date", end_date)):
+                if not raw_date:
+                    continue
+                try:
+                    date.fromisoformat(raw_date)
+                except ValueError:
+                    return Response(
+                        {"error": f"{key} inválida. Use AAAA-MM-DD."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
             search = request.GET.get("search", "").strip()
             fechamento_filter = request.GET.get("fechamento", "").strip()
             canal_filter = request.GET.get("canal", "").strip()

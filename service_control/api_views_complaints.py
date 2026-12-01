@@ -74,7 +74,11 @@ def parse_period(params):
         raw = params.get(key)
         parsed[key] = None
         if raw:
-            value = parse_date(raw) if isinstance(raw, str) else None
+            try:
+                value = parse_date(raw) if isinstance(raw, str) else None
+            except ValueError:
+                # parse_date levanta (não devolve None) em data bem formada e impossível.
+                value = None
             if value is None:
                 errors[key] = "Data inválida. Use o formato AAAA-MM-DD."
             parsed[key] = value
@@ -117,7 +121,10 @@ def validate_payload(data, partial):
 
     if data.get("date") not in (None, ""):
         raw = data.get("date")
-        value = parse_date(raw) if isinstance(raw, str) else None
+        try:
+            value = parse_date(raw) if isinstance(raw, str) else None
+        except ValueError:
+            value = None
         if value is None:
             errors["date"] = "Data inválida. Use o formato AAAA-MM-DD."
         else:
