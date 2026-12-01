@@ -48,6 +48,7 @@ def serialize_complaint(c):
         "employee_name": c.employee.name if c.employee else None,
         "relato": c.relato,
         "solucao": c.solucao,
+        "resolved": bool((c.solucao or "").strip()),
         "service_order_id": c.service_order_id,
         "client_id": c.client_id,
         "client_name": c.client.name if c.client else None,
@@ -132,7 +133,14 @@ def validate_payload(data, partial):
             fields[field] = None
             continue
         pk = _parse_int(raw, None)
-        obj = model.objects.filter(pk=pk).first() if pk else None
+        candidates = model.objects.all()
+        if field == "employee":
+            # Funcionário inativo continua valendo (o erro é de quando trabalhava);
+            # cliente nunca é responsável.
+            candidates = Person.objects.filter(person_type__isnull=False).exclude(
+                person_type__type="CLIENTE"
+            )
+        obj = candidates.filter(pk=pk).first() if pk else None
         if obj is None:
             errors[key] = message
         else:
@@ -281,7 +289,8 @@ class ComplaintSummaryAPIView(APIView):
             {"kind": row["kind"], "label": KIND_LABELS.get(row["kind"], row["kind"]), "quantidade": row["quantidade"]}
             for row in qs.values("kind").annotate(quantidade=Count("id")).order_by("-quantidade", "kind")
         ]
-        resolved = qs.exclude(solucao="").count()
+        # Mesma regra do campo resolved das linhas: solução só com espaços não resolve.
+        resolved = qs.exclude(solucao__regex=r"^\s*$").count()
 
         return Response(
             {

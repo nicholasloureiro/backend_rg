@@ -164,3 +164,30 @@ class TestAdminOnly:
 
     def test_summary_forbidden_for_attendant(self, attendant_client):
         assert attendant_client.get(f"{URL}summary/").status_code == 403
+
+
+@pytest.mark.django_db
+class TestEmployeeAndResolved:
+    """Responsável pode ser funcionário inativo, nunca um cliente; resolvido é derivado."""
+
+    def test_inactive_employee_is_accepted(self, attendant_client, admin_user):
+        admin_user.user.is_active = False
+        admin_user.user.save()
+        resp = attendant_client.post(
+            URL, {"kind": "ERRO", "relato": "x", "employee_id": admin_user.id}, format="json"
+        )
+        assert resp.status_code == 201, resp.data
+        assert resp.json()["employee_id"] == admin_user.id
+
+    def test_client_is_not_an_employee(self, attendant_client, client_person):
+        resp = attendant_client.post(
+            URL, {"kind": "ERRO", "relato": "x", "employee_id": client_person.id}, format="json"
+        )
+        assert resp.status_code == 400
+        assert resp.json()["errors"]["employee_id"] == "Funcionário não encontrado."
+
+    def test_resolved_follows_solucao(self, attendant_client, attendant_user):
+        make(attendant_user, solucao="")
+        make(attendant_user, solucao="Refeita a bainha")
+        rows = attendant_client.get(URL).json()["results"]
+        assert sorted(r["resolved"] for r in rows) == [False, True]
