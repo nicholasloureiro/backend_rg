@@ -145,6 +145,14 @@ Production runs on Railway:
 
 The `Dockerfile` at the repo root is the production build. It installs dependencies with `uv` and runs Gunicorn with 4 workers and a 120s timeout.
 
+Required environment in production (DEBUG unset or false):
+- `SECRET_KEY`: random, at least 50 characters. It also signs every JWT. Without it, or with a
+  `django-insecure-*` / placeholder value, the server refuses to start (`ImproperlyConfigured`).
+  Changing it logs everybody out.
+- `ALLOWED_HOSTS` (optional): comma-separated. When unset, production accepts the two Railway
+  backend domains, `healthcheck.railway.app`, `localhost` and `127.0.0.1`.
+- CORS stays open to every origin (the API authenticates with a Bearer header, not cookies).
+
 ## License
 
 Proprietary — Decode Dev / Roupa de Gala.

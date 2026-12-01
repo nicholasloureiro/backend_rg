@@ -14,6 +14,7 @@ import os
 from datetime import timedelta
 from pathlib import Path
 
+from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
 
 # Load environment variables from .env file
@@ -34,13 +35,56 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 # Quick-start development settings - unsuitable for production
 # See https://docs.djangoproject.com/en/4.2/howto/deployment/checklist/
 
-# SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = "django-insecure-a)7qk&0y*2625)2)k6lv9xjgk4s)evox%d%7#e*+5q=w%2i6oe"
-
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = env_bool("DEBUG")
 
-ALLOWED_HOSTS = ["*"]
+
+def env_list(name, default):
+    value = os.getenv(name)
+    if value is None or not value.strip():
+        return default
+    return [item.strip() for item in value.split(",") if item.strip()]
+
+
+# SECRET_KEY também assina os JWT (SIMPLE_JWT abaixo). A chave que ficou no
+# repositório desde 2025 permitia a qualquer pessoa com o código forjar um token
+# de ADMINISTRADOR, por isso ela vem só do ambiente. Chaves "django-insecure-*"
+# (o formato da antiga) e o placeholder do .env.example contam como ausentes.
+_PLACEHOLDER_SECRET_KEYS = {"change-me-to-a-random-secret"}
+# A Railway injeta estas variáveis em todo serviço: lá nunca vale a chave de
+# desenvolvimento, nem se alguém copiar DEBUG=True do .env.example.
+_ON_RAILWAY = any(
+    os.getenv(name)
+    for name in ("RAILWAY_ENVIRONMENT", "RAILWAY_ENVIRONMENT_NAME", "RAILWAY_ENVIRONMENT_ID", "RAILWAY_PROJECT_ID")
+)
+
+SECRET_KEY = (os.getenv("SECRET_KEY") or "").strip()
+if not SECRET_KEY or SECRET_KEY.startswith("django-insecure-") or SECRET_KEY in _PLACEHOLDER_SECRET_KEYS:
+    if DEBUG and not _ON_RAILWAY:
+        # Só para rodar local (runserver, e2e). Tem o prefixo recusado acima, então
+        # copiá-la para o ambiente de produção também impede o servidor de subir.
+        SECRET_KEY = "django-insecure-dev-only-never-valid-in-production"
+    else:
+        raise ImproperlyConfigured(
+            "SECRET_KEY ausente ou insegura. Defina a variável de ambiente SECRET_KEY com um valor "
+            "aleatório (por exemplo: python -c \"import secrets; print(secrets.token_urlsafe(64))\")."
+        )
+
+# Em produção só os domínios da Railway; ALLOWED_HOSTS no ambiente substitui a lista.
+# healthcheck.railway.app é o Host que o healthcheck da Railway envia.
+# Em DEBUG (local) aceita qualquer host, como antes, para não quebrar os testes manuais.
+ALLOWED_HOSTS = env_list(
+    "ALLOWED_HOSTS",
+    ["*"]
+    if DEBUG
+    else [
+        "backendrg-production.up.railway.app",
+        "roupadegala-production.up.railway.app",
+        "healthcheck.railway.app",
+        "localhost",
+        "127.0.0.1",
+    ],
+)
 
 # Application definition
 
@@ -228,7 +272,10 @@ SIMPLE_JWT = {
 }
 
 # CORS Configuration
-CORS_ALLOW_ALL_ORIGINS = True  # Para desenvolvimento - ajustar para produção
+# Continua aberto de propósito: a API autentica por header Bearer, não por cookie,
+# então outro site não consegue agir com a sessão de ninguém. Restringir exige saber
+# todas as origens que chamam a produção (ver deploy notes do round 2).
+CORS_ALLOW_ALL_ORIGINS = True
 CORS_ALLOW_CREDENTIALS = True
 
 CORS_ALLOW_HEADERS = [

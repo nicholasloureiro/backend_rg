@@ -4,7 +4,14 @@ so the test suite doesn't need a running PostgreSQL.
 
 Referenced from pytest.ini via DJANGO_SETTINGS_MODULE.
 """
-from roupadegala.settings import *  # noqa: F401, F403
+import logging
+import os
+
+# settings.py recusa subir sem SECRET_KEY quando DEBUG está desligado; a suíte
+# usa uma chave própria, que só existe aqui e nunca assina token de produção.
+os.environ.setdefault("SECRET_KEY", "test-only-secret-key-for-the-pytest-suite-0123456789")
+
+from roupadegala.settings import *  # noqa: E402, F401, F403
 
 DATABASES = {
     "default": {
@@ -32,6 +39,4 @@ PASSWORD_HASHERS = [
 ]
 
 # Silence logging during tests
-import logging
-
 logging.disable(logging.CRITICAL)
