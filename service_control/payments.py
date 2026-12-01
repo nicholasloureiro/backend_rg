@@ -210,14 +210,18 @@ def build_payment_entry(
 
 
 def recompute_advance_payment(payment_details):
-    """Return the net advance_payment from payment_details, treating estorno as negative."""
+    """Return the net advance_payment from payment_details, treating estorno as negative.
+
+    Valor ilegível (ex.: "abc" de um livro antigo) conta zero, como no Financeiro:
+    um lançamento quebrado não pode derrubar detalhe, prévia e cancelamento da OS.
+    """
     if not isinstance(payment_details, list):
         return Decimal("0")
     total = Decimal("0")
     for entry in payment_details:
         if not isinstance(entry, dict):
             continue
-        amt = Decimal(str(entry.get("amount", 0) or 0))
+        amt = _entry_amount(entry.get("amount", 0) or 0) or Decimal("0")
         if entry.get("tipo") == "estorno":
             total -= abs(amt)
         else:

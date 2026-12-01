@@ -4489,6 +4489,10 @@ class ServiceOrderPaymentEntryAPIView(APIView):
             try:
                 amt = Decimal(str(request.data["amount"]))
             except Exception:
+                amt = None
+            # NaN/Infinity passam pelo Decimal e só quebravam na comparação ou no
+            # save (500); não são valor.
+            if amt is None or not amt.is_finite():
                 return Response(
                     {"error": "Valor inválido."},
                     status=status.HTTP_400_BAD_REQUEST,
