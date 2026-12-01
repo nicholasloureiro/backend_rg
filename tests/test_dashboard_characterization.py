@@ -39,9 +39,12 @@ def dashboard_data(db, client_person, admin_user, attendant_user):
         ]
 
     # 1) A, FINALIZADO, Aluguel, NOIVA, INSTAGRAM
+    # advance_payment acompanha o livro: sem ele o save() deixaria um restante de
+    # 500 em aberto, que o leitor único do caixa conta como restante legado.
     ServiceOrder.objects.create(
         renter=client_person, employee=A, attendant=A, order_date=today,
         service_order_phase=phases["FINALIZADO"], total_value=Decimal("500.00"),
+        advance_payment=Decimal("500.00"),
         renter_role="NOIVA", came_from="INSTAGRAM", service_type="Aluguel",
         payment_details=pd((500.0, "sinal")),
     )
@@ -97,13 +100,22 @@ class TestDashboardCharacterization:
         data = resp.json()["data"]
 
         # ----- KPIs -----
+        # Chaves novas são aditivas; total_recebido passou a contar o sinal de 100 da
+        # OS recusada (o dinheiro entrou no caixa e o Financeiro já o mostrava).
         assert data["kpis"] == {
-            "total_recebido": 1720.0,
+            "total_recebido": 1820.0,
             "total_vendido": 1700.0,
             "total_atendimentos": 5,
             "atendimentos_fechados": 3,
             "atendimentos_nao_fechados": 1,
             "taxa_conversao": 60.0,
+            "atendimentos_cancelados": 0,
+            "atendimentos_em_aberto": 1,
+            "desfechos": {"fechados": 3, "em_aberto": 1, "nao_fechados": 1, "cancelados": 0},
+            "total_voucher_utilizado": 0.0,
+            "ticket_medio": round(1700 / 3, 2),
+            "ticket_medio_aluguel": 500.0,
+            "ticket_medio_venda": 600.0,
         }
 
         # ----- atendentes: taxa de conversão (desc) -----
@@ -147,17 +159,29 @@ class TestDashboardCharacterization:
             {"id": _pid("ATENDENTE TEST"), "nome": "ATENDENTE TEST"},
         ]
         assert data["filtros_disponiveis"]["tipos_cliente"] == ["MADRINHA", "NOIVA"]
-        assert data["filtros_disponiveis"]["formas_pagamento"] == []
+        # Formas canônicas fixas (chave aceita pelo filtro), em ordem de rótulo.
+        assert data["filtros_disponiveis"]["formas_pagamento"] == [
+            {"chave": "credito", "rotulo": "Crédito"},
+            {"chave": "debito", "rotulo": "Débito"},
+            {"chave": "dinheiro", "rotulo": "Dinheiro"},
+            {"chave": "link", "rotulo": "Link de pagamento"},
+            {"chave": "pix", "rotulo": "PIX"},
+            {"chave": "transferencia", "rotulo": "Transferência"},
+            {"chave": "voucher", "rotulo": "Voucher"},
+        ]
         assert data["filtros_disponiveis"]["canais_origem"] == ["GOOGLE", "INSTAGRAM"]
+        assert data["filtros_disponiveis"]["canais_origem_ativos"] == [
+            "CLIENTE", "SITE", "INSTAGRAM", "FACEBOOK", "GOOGLE", "INDICACAO", "LISTA",
+            "FACHADA", "OUTRO",
+        ]
 
         # ----- resultados financeiros (dia/semana/mês idênticos: só há hoje) -----
-        # total_recebido agora bate com o dos KPIs (1720): cada pagamento conta
-        # exatamente uma vez. O bug legado que somava em dobro os pagamentos de
-        # OS virtuais em fase confirmada (resultando em 1740) foi corrigido.
+        # total_recebido bate com o dos KPIs (1820): cada pagamento conta exatamente
+        # uma vez, pela mesma regra do Financeiro.
         for periodo in ("dia", "semana", "mes"):
             assert data["resultados"][periodo] == {
                 "total_pedidos": 1700.0,
-                "total_recebido": 1720.0,
+                "total_recebido": 1820.0,
                 "numero_pedidos": 3,
             }, periodo
 
@@ -173,6 +197,8 @@ class TestDashboardCharacterization:
 
         # ----- status/agenda (nenhuma data agendada => tudo zero) -----
         assert data["status"] == {
+            "itens_em_atraso": [],
+            "itens_hoje": [],
             "em_atraso": {"provas": 0, "retiradas": 0, "devolucoes": 0},
             "hoje": {"provas": 0, "retiradas": 0, "devolucoes": 0},
             "proximos_10_dias": {"provas": 0, "retiradas": 0, "devolucoes": 0},
@@ -191,9 +217,9 @@ class TestDashboardCharacterization:
         )
         assert resp.status_code == 200
         data = resp.json()["data"]
-        # Fixture: 1720 = 500 + 100 + 200 + 400 + 600 + 50 (virtual) - 30 (estorno virtual)
-        assert data["kpis"]["total_recebido"] == 1720.0
-        assert data["resultados"]["dia"]["total_recebido"] == 1720.0
+        # Fixture: 1820 = 500 + 100 (recusada) + 200 + 400 + 600 + 50 (virtual) - 30 (estorno virtual)
+        assert data["kpis"]["total_recebido"] == 1820.0
+        assert data["resultados"]["dia"]["total_recebido"] == 1820.0
         assert (
             data["resultados"]["dia"]["total_recebido"]
             == data["kpis"]["total_recebido"]

@@ -50,6 +50,7 @@ from .api_views_contracts import (
     ContractTemplateDetailAPIView,
     ContractTemplateListCreateAPIView,
 )
+from .api_views_origins import ServiceOrderOriginsAPIView
 from .api_views_reasons import (
     ReasonDetailAPIView,
     ReasonListCreateAPIView,
@@ -174,6 +175,11 @@ urlpatterns = [
         "service-orders/reasons/<int:reason_id>/",
         ReasonDetailAPIView.as_view(),
         name="api_reason_detail",
+    ),
+    path(
+        "service-orders/origins/",
+        ServiceOrderOriginsAPIView.as_view(),
+        name="api_service_order_origins",
     ),
     path(
         "service-orders/refusal-reasons/",

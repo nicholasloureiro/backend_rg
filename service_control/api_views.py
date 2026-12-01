@@ -48,11 +48,27 @@ from .phases import (
     SOLD_PHASES,
     event_status,
     is_late,
+    late_due,
     late_pickup_q,
     late_reason,
     late_return_q,
     orders_for_phase_tab,
 )
+from .metrics import (
+    comparison,
+    comparison_base,
+    daily_series,
+    is_non_cash,
+    order_kpis,
+    order_payment_methods,
+    payment_method_options,
+    payment_source_orders,
+    reason_counts,
+    series_window,
+    split_received,
+    ticket_medio,
+)
+from .origins import ACTIVE_ORIGIN_VALUES
 from .vouchers import VoucherError, redeem, restore_entry, voucher_payload
 
 logger = logging.getLogger(__name__)
@@ -2259,6 +2275,7 @@ class ServiceOrderDashboardAPIView(APIView):
 
             # ========== PROCESSAR FILTROS ==========
             filters = self._parse_filters(request)
+            data_inicio, data_fim = filters["data_inicio"], filters["data_fim"]
 
             # Datas para cálculos de período
             today = date.today()
@@ -2267,17 +2284,20 @@ class ServiceOrderDashboardAPIView(APIView):
             in_10_days = today + timedelta(days=10)
 
             # ========== BUSCAR DADOS BASE ==========
-            # Materializa o queryset base UMA vez (com os relacionamentos já
-            # carregados) e reutiliza a mesma lista em todos os cálculos, em vez
-            # de re-executar a query base a cada método.
-            base_orders = list(self._get_base_queryset(filters))
+            # Uma query traz as OS do período, da janela da série e da base do
+            # comparativo; cada cálculo recorta a lista em memória.
+            window_start, _ = series_window(data_inicio, data_fim)
+            comparison_start = comparison_base(data_inicio, data_fim)["dates"][0]
+            span_start = min(data_inicio, window_start, comparison_start)
+            span_orders = list(self._get_base_queryset(filters, span_start))
+            base_orders = [o for o in span_orders if data_inicio <= o.order_date <= data_fim]
 
-            # Pagamentos (payment_details) de todas as OS confirmadas/virtuais,
-            # buscados numa única query e reaproveitados por KPIs e financeiro.
-            payment_rows = self._fetch_payment_rows()
+            # Caixa por dia: um leitor do livro (iter_transactions) para KPIs, série,
+            # comparativo e resultados, igual ao Financeiro e à Planilha.
+            cash = self._received_by_day(filters)
 
             # ========== CALCULAR MÉTRICAS NOVAS (estilo Looker) ==========
-            kpis = self._calculate_kpis(base_orders, filters, payment_rows)
+            kpis = self._calculate_kpis(base_orders, filters, cash)
             atendentes_conversao = self._calculate_atendentes_taxa_conversao(base_orders)
             atendentes_vendido = self._calculate_atendentes_total_vendido(base_orders)
             grafico_tipo_cliente = self._calculate_grafico_tipo_cliente(base_orders)
@@ -2287,7 +2307,9 @@ class ServiceOrderDashboardAPIView(APIView):
 
             # ========== CALCULAR MÉTRICAS LEGADAS (agenda e resultados) ==========
             status_metrics = self._calculate_status_metrics(today, in_10_days)
-            resultados = self._calculate_financial_metrics(today, week_start, month_start, payment_rows)
+            resultados = self._calculate_financial_metrics(
+                today, week_start, month_start, cash["todos"]
+            )
 
             # ========== OS DO DIA (todas as OS de hoje por fase) ==========
             os_do_dia = self._calculate_os_do_dia(today)
@@ -2304,10 +2326,18 @@ class ServiceOrderDashboardAPIView(APIView):
                         "grafico_tipo_cliente": grafico_tipo_cliente,
                         "grafico_canal_origem": grafico_canal_origem,
                         "grafico_aluguel_venda": grafico_aluguel_venda,
+                        "motivos_nao_fechamento": reason_counts(base_orders, "RECUSADA"),
+                        "motivos_cancelamento": reason_counts(base_orders, CANCELLED),
+                        "serie_diaria": daily_series(
+                            data_inicio, data_fim, span_orders, cash["filtrado"]
+                        ),
+                        "comparativo": comparison(
+                            data_inicio, data_fim, span_orders, cash["filtrado"]
+                        ),
                         "filtros_disponiveis": filtros_disponiveis,
                         "periodo": {
-                            "data_inicio": filters["data_inicio"].isoformat(),
-                            "data_fim": filters["data_fim"].isoformat(),
+                            "data_inicio": data_inicio.isoformat(),
+                            "data_fim": data_fim.isoformat(),
                         },
                         # Métricas legadas (agenda e resultados financeiros)
                         "status": status_metrics,
@@ -2350,7 +2380,9 @@ class ServiceOrderDashboardAPIView(APIView):
                 data_fim = today
         else:
             data_fim = today
-        
+        if data_inicio > data_fim:
+            data_inicio, data_fim = data_fim, data_inicio
+
         # Outros filtros
         atendente_id = request.query_params.get("atendente_id")
         tipo_cliente = request.query_params.get("tipo_cliente")
@@ -2362,19 +2394,34 @@ class ServiceOrderDashboardAPIView(APIView):
             "data_fim": data_fim,
             "atendente_id": int(atendente_id) if atendente_id else None,
             "tipo_cliente": tipo_cliente.upper() if tipo_cliente else None,
-            "forma_pagamento": forma_pagamento.upper() if forma_pagamento else None,
+            # Chave canônica: "Crédito", "CREDITO" e "credito" filtram igual.
+            "forma_pagamento": normalize_payment_method(forma_pagamento) or None,
             "canal_origem": canal_origem.upper() if canal_origem else None,
         }
 
-    def _get_base_queryset(self, filters):
-        """Retorna queryset base com filtros aplicados"""
+    def _order_matches(self, order, filters):
+        """Filtros de atendente, tipo de cliente e canal, sobre a OS."""
+        if filters["atendente_id"] and order.employee_id != filters["atendente_id"]:
+            return False
+        if filters["tipo_cliente"] and (order.renter_role or "").upper() != filters["tipo_cliente"]:
+            return False
+        if filters["canal_origem"] and (order.came_from or "").upper() != filters["canal_origem"]:
+            return False
+        return True
+
+    def _get_base_queryset(self, filters, span_start=None):
+        """OS de atendimento (não virtuais) de span_start até data_fim, com filtros.
+
+        A forma de pagamento é filtrada em Python, pelo livro (order_payment_methods):
+        o texto payment_method antigo não tem forma canônica confiável.
+        """
         # renter fica fora do select_related: nenhum consumidor de base_orders
         # acessa a FK (renter_role é CharField da própria OS).
         qs = ServiceOrder.objects.filter(
-            order_date__gte=filters["data_inicio"],
+            order_date__gte=span_start or filters["data_inicio"],
             order_date__lte=filters["data_fim"],
             is_virtual=False,
-        ).select_related("service_order_phase", "employee")
+        ).select_related("service_order_phase", "employee", "justification_reason")
         
         # Aplicar filtros opcionais
         if filters["atendente_id"]:
@@ -2383,102 +2430,85 @@ class ServiceOrderDashboardAPIView(APIView):
         if filters["tipo_cliente"]:
             qs = qs.filter(renter_role__iexact=filters["tipo_cliente"])
             
-        if filters["forma_pagamento"]:
-            qs = qs.filter(payment_method__icontains=filters["forma_pagamento"])
-            
         if filters["canal_origem"]:
             qs = qs.filter(came_from__iexact=filters["canal_origem"])
 
-        return qs
+        method = filters["forma_pagamento"]
+        if not method:
+            return qs
+        return (order for order in qs if method in order_payment_methods(order))
 
-    def _fetch_payment_rows(self):
+    def _received_by_day(self, filters):
+        """Total recebido e voucher por dia ("AAAA-MM-DD" -> Decimal).
+
+        `todos` ignora os filtros (bloco resultados); `filtrado` aplica atendente,
+        tipo e canal à OS e a forma de pagamento ao lançamento. Voucher fica fora
+        do recebido e vai para `voucher`.
         """
-        Busca, numa ÚNICA query, os payment_details de todas as OS que são
-        confirmadas OU virtuais — as duas categorias usadas nos cálculos de
-        Total Recebido (KPIs) e resultados financeiros. Cada OS aparece uma
-        única vez na lista, então cada pagamento é contado exatamente uma vez
-        pelos consumidores.
-
-        Antes cada um desses cálculos varria a tabela inteira de OS em Python
-        (4 varreduras completas por request). Agora buscamos apenas a coluna
-        necessária uma vez e reutilizamos a lista em memória.
-
-        Retorna a lista de payment_details (um item por OS).
-        """
-        from django.db.models import Q
-
-        return list(
-            ServiceOrder.objects.filter(
-                Q(service_order_phase__name__in=self.FASES_FECHADAS) | Q(is_virtual=True)
+        orders = (
+            payment_source_orders()
+            .select_related("service_order_phase")
+            .only(
+                "advance_payment",
+                "remaining_payment",
+                "payment_details",
+                "payment_method",
+                "order_date",
+                "data_devolvido",
+                "employee_id",
+                "renter_role",
+                "came_from",
+                "service_order_phase__name",
             )
-            .exclude(payment_details__isnull=True)
-            .values_list("payment_details", flat=True)
+        )
+        todos, filtrado, voucher = {}, {}, {}
+        method = filters["forma_pagamento"]
+        for order in orders.iterator(chunk_size=2000):
+            order_ok = self._order_matches(order, filters)
+            for row in iter_transactions(order):
+                day = row["date"]
+                if not day:
+                    continue
+                non_cash = is_non_cash(row["method"])
+                if not non_cash:
+                    todos[day] = todos.get(day, Decimal("0")) + row["amount"]
+                if not order_ok or (method and row["method"] != method):
+                    continue
+                target = voucher if non_cash else filtrado
+                target[day] = target.get(day, Decimal("0")) + row["amount"]
+        return {"todos": todos, "filtrado": filtrado, "voucher": voucher}
+
+    @staticmethod
+    def _sum_days(by_day, start, end):
+        start_s, end_s = start.isoformat(), end.isoformat()
+        return sum(
+            (amount for day, amount in by_day.items() if start_s <= day <= end_s),
+            Decimal("0"),
         )
 
-    def _calculate_kpis(self, base_orders, filters, payment_rows):
+    def _calculate_kpis(self, base_orders, filters, cash):
         """
-        Calcula KPIs principais do dashboard:
-        - Total Recebido: soma de advance_payment + remaining_payment (para OS finalizadas)
-        - Total Vendido: soma de total_value das OS confirmadas
-        - Total de Atendimentos: contagem total de OS no período
-        - Atendimentos Fechados: OS confirmadas (não recusadas/pendentes)
-        - Atendimentos Não Fechados: OS recusadas
-        - Taxa de Conversão: (fechados / total) * 100
+        KPIs do período, pelas regras de metrics.py (as mesmas da Planilha):
+        - total_recebido: lançamentos com data de pagamento no período, estorno
+          negativo, voucher fora (vai em total_voucher_utilizado)
+        - total_vendido / fechados: OS de fases vendidas, incluindo a cancelada
+        - desfechos: fechados (sem canceladas), em aberto, não fechados, cancelados
+        - ticket_medio*: fechadas não canceladas com total > 0
         """
-        fases_fechadas = set(self.FASES_FECHADAS)
-
-        total_atendimentos = len(base_orders)
-
-        # Atendimentos fechados (confirmados)
-        fechados = [
-            o for o in base_orders
-            if o.service_order_phase and o.service_order_phase.name in fases_fechadas
-        ]
-        atendimentos_fechados = len(fechados)
-
-        # Atendimentos não fechados (recusados)
-        atendimentos_nao_fechados = sum(
-            1 for o in base_orders
-            if o.service_order_phase and o.service_order_phase.name == "RECUSADA"
-        )
-
-        # Total Vendido (valor das OS confirmadas)
-        total_vendido = Decimal("0.00")
-        for order in fechados:
-            if order.total_value:
-                total_vendido += order.total_value
-
-        # Total Recebido — soma de TODOS os pagamentos (OS confirmadas +
-        # virtuais) cuja data de pagamento cai no período filtrado.
-        # payment_rows já é exatamente a união "confirmada OU virtual", cada OS
-        # contada uma única vez, então basta somar tudo.
-        total_recebido = Decimal("0.00")
-        data_inicio_str = str(filters["data_inicio"])
-        data_fim_str = str(filters["data_fim"])
-        for payment_details in payment_rows:
-            if payment_details and isinstance(payment_details, list):
-                for pag in payment_details:
-                    pag_data = pag.get("data", "")
-                    pag_date = pag_data[:10] if pag_data else None
-                    if pag_date and data_inicio_str <= pag_date <= data_fim_str:
-                        amt = Decimal(str(pag.get("amount", 0)))
-                        if pag.get("tipo") == "estorno":
-                            amt = -abs(amt)
-                        total_recebido += amt
-
-        # Taxa de conversão
-        taxa_conversao = round(
-            (atendimentos_fechados / total_atendimentos * 100) if total_atendimentos > 0 else 0,
-            2
-        )
-
+        counts = order_kpis(base_orders)
+        start, end = filters["data_inicio"], filters["data_fim"]
         return {
-            "total_recebido": float(total_recebido),
-            "total_vendido": float(total_vendido),
-            "total_atendimentos": total_atendimentos,
-            "atendimentos_fechados": atendimentos_fechados,
-            "atendimentos_nao_fechados": atendimentos_nao_fechados,
-            "taxa_conversao": taxa_conversao,
+            "total_recebido": float(self._sum_days(cash["filtrado"], start, end)),
+            "total_vendido": float(counts["total_vendido"]),
+            "total_atendimentos": counts["total_atendimentos"],
+            "atendimentos_fechados": counts["atendimentos_fechados"],
+            "atendimentos_nao_fechados": counts["atendimentos_nao_fechados"],
+            "taxa_conversao": counts["taxa_conversao"],
+            "atendimentos_cancelados": counts["atendimentos_cancelados"],
+            "atendimentos_em_aberto": counts["atendimentos_em_aberto"],
+            "desfechos": counts["desfechos"],
+            "total_voucher_utilizado": float(self._sum_days(cash["voucher"], start, end)),
+            **ticket_medio(base_orders),
         }
 
     def _calculate_atendentes_taxa_conversao(self, base_orders):
@@ -2651,50 +2681,45 @@ class ServiceOrderDashboardAPIView(APIView):
         
         return result
 
+    # Balde de cada service_type no gráfico; o que não está aqui vai para OUTROS.
+    # Compra é venda (mesmo fluxo de retirada e a mesma regra do ticket de venda).
+    TIPO_SERVICO_BALDE = {
+        "Aluguel": "ALUGUEL",
+        "Venda": "VENDA",
+        "Compra": "VENDA",
+        "Aluguel + Venda": "ALUGUEL_VENDA",
+    }
+
     def _calculate_grafico_aluguel_venda(self, base_orders):
         """
-        Calcula dados para gráfico de valores por tipo de serviço (aluguel vs venda)
-        Mostra valores totais de aluguel e venda no período, ignorando 'Aluguel + Venda'
+        Valor, quantidade e média das OS fechadas por tipo de serviço.
+
+        Toda OS fechada cai em exatamente um balde (ALUGUEL, VENDA, ALUGUEL_VENDA,
+        OUTROS), para os baldes somarem total_vendido e atendimentos_fechados.
         """
         fases_fechadas = set(self.FASES_FECHADAS)
-
-        # Agrupar por tipo de serviço
         tipo_counts = {}
 
         for order in base_orders:
-            tipo = order.service_type
-            
-            # Mapear apenas Aluguel e Venda, ignorar outros (como Aluguel + Venda, Compra)
-            if tipo == "Aluguel":
-                tipo_key = "ALUGUEL"
-            elif tipo == "Venda":
-                tipo_key = "VENDA"
-            else:
-                continue  # Ignorar outros tipos
-            
-            if tipo_key not in tipo_counts:
-                tipo_counts[tipo_key] = {
-                    "tipo": tipo_key,
-                    "valor_total": Decimal("0.00"),
-                    "quantidade_os": 0,
-                    "valor_medio": Decimal("0.00"),
-                }
-            
-            # Só contar valores de OS fechadas
-            if order.service_order_phase and order.service_order_phase.name in fases_fechadas:
-                if order.total_value:
-                    tipo_counts[tipo_key]["valor_total"] += order.total_value
-                tipo_counts[tipo_key]["quantidade_os"] += 1
-        
-        # Calcular valor médio
+            if not (order.service_order_phase and order.service_order_phase.name in fases_fechadas):
+                continue
+            tipo_key = self.TIPO_SERVICO_BALDE.get(order.service_type, "OUTROS")
+            dados = tipo_counts.setdefault(tipo_key, {
+                "tipo": tipo_key,
+                "valor_total": Decimal("0.00"),
+                "quantidade_os": 0,
+                "valor_medio": Decimal("0.00"),
+            })
+            dados["valor_total"] += order.total_value or Decimal("0")
+            dados["quantidade_os"] += 1
+
         result = []
-        for tipo, dados in tipo_counts.items():
-            if dados["quantidade_os"] > 0:
-                dados["valor_medio"] = dados["valor_total"] / dados["quantidade_os"]
+        for dados in tipo_counts.values():
+            dados["valor_medio"] = dados["valor_total"] / dados["quantidade_os"]
             dados["valor_total"] = float(dados["valor_total"])
             dados["valor_medio"] = float(dados["valor_medio"])
             result.append(dados)
-        
+
         # Ordenar por valor total (maior primeiro)
         result.sort(key=lambda x: x["valor_total"], reverse=True)
         
@@ -2728,15 +2753,9 @@ class ServiceOrderDashboardAPIView(APIView):
         tipos_cliente = [t.upper() for t in tipos_cliente if t]
         tipos_cliente = sorted(list(set(tipos_cliente)))
         
-        # Formas de pagamento (valores únicos de payment_method)
-        formas_pagamento = list(
-            ServiceOrder.objects.exclude(payment_method__isnull=True)
-            .exclude(payment_method="")
-            .values_list("payment_method", flat=True)
-            .distinct()
-        )
-        formas_pagamento = [f.upper() for f in formas_pagamento if f]
-        formas_pagamento = sorted(list(set(formas_pagamento)))
+        # Formas canônicas (chave aceita por forma_pagamento): o texto antigo de
+        # payment_method gerava uma opção por grafia ("PIX", "pix, PIX").
+        formas_pagamento = payment_method_options()
         
         # Canais de origem (valores únicos de came_from)
         canais_origem = list(
@@ -2753,6 +2772,7 @@ class ServiceOrderDashboardAPIView(APIView):
             "tipos_cliente": tipos_cliente,
             "formas_pagamento": formas_pagamento,
             "canais_origem": canais_origem,
+            "canais_origem_ativos": list(ACTIVE_ORIGIN_VALUES),
         }
 
     def _calculate_status_metrics(self, today, in_10_days):
@@ -2803,6 +2823,8 @@ class ServiceOrderDashboardAPIView(APIView):
         )
 
         return {
+            "itens_em_atraso": self._late_items(today, q_real),
+            "itens_hoje": self._today_items(today, q_active),
             "em_atraso": {
                 "provas": counts["atraso_provas"],
                 "retiradas": counts["atraso_retiradas"],
@@ -2820,6 +2842,75 @@ class ServiceOrderDashboardAPIView(APIView):
             },
         }
 
+    LATE_ITEMS_CAP = 50
+    TODAY_ITEM_ORDER = ("prova", "retirada", "devolucao")
+
+    @staticmethod
+    def _client_label(order):
+        if order.renter_id and order.renter:
+            return order.renter.name
+        return order.client_name or ""
+
+    def _late_items(self, today, q_real):
+        """Uma linha por OS atrasada, pela mesma regra das contagens em_atraso."""
+        from django.db.models import Q
+
+        late = ServiceOrder.objects.filter(
+            q_real & (Q(late_pickup_q(today)) | Q(late_return_q(today)))
+        ).select_related("renter", "employee", "service_order_phase", "event")
+        items = []
+        for order in late:
+            due = late_due(order, today)
+            if due is None or due[1] is None:
+                continue
+            tipo, due_date = due
+            items.append({
+                "id": order.id,
+                "cliente": self._client_label(order),
+                "tipo": tipo,
+                "data_prevista": due_date.isoformat(),
+                "dias_atraso": (today - due_date).days,
+                "atendente": order.employee.name if order.employee else "",
+            })
+        items.sort(key=lambda item: (-item["dias_atraso"], item["cliente"]))
+        # Lista limitada; as contagens em em_atraso nunca são.
+        return items[: self.LATE_ITEMS_CAP]
+
+    def _today_items(self, today, q_active):
+        """Provas, retiradas e devoluções marcadas para hoje (regra de status.hoje)."""
+        from django.db.models import Q
+
+        orders = ServiceOrder.objects.filter(
+            q_active & (Q(prova_date=today) | Q(retirada_date=today) | Q(devolucao_date=today))
+        ).select_related("renter", "employee")
+        items = []
+        for order in orders:
+            for tipo, day in (
+                ("prova", order.prova_date),
+                ("retirada", order.retirada_date),
+                ("devolucao", order.devolucao_date),
+            ):
+                if day == today:
+                    items.append({
+                        "id": order.id,
+                        "cliente": self._client_label(order),
+                        "tipo": tipo,
+                        "atendente": order.employee.name if order.employee else "",
+                    })
+        items.sort(key=lambda item: (self.TODAY_ITEM_ORDER.index(item["tipo"]), item["cliente"]))
+        return items
+
+    # Fases com lista própria em os_do_dia; qualquer outra (ou sem fase) vai em outras.
+    OS_DO_DIA_LISTAS = (
+        ("pendentes", "PENDENTE"),
+        ("em_producao", "EM_PRODUCAO"),
+        ("recusadas", "RECUSADA"),
+        ("canceladas", CANCELLED),
+        ("aguardando_retirada", "AGUARDANDO_RETIRADA"),
+        ("aguardando_devolucao", "AGUARDANDO_DEVOLUCAO"),
+        ("finalizadas", "FINALIZADO"),
+    )
+
     def _calculate_os_do_dia(self, today):
         """Retorna resumo das OS do dia agrupadas por fase"""
         today_orders = (
@@ -2828,7 +2919,9 @@ class ServiceOrderDashboardAPIView(APIView):
         )
 
         phases_map = {}
+        total = 0
         for order in today_orders:
+            total += 1
             phase_name = order.service_order_phase.name if order.service_order_phase else "SEM_FASE"
             if phase_name not in phases_map:
                 phases_map[phase_name] = []
@@ -2839,23 +2932,24 @@ class ServiceOrderDashboardAPIView(APIView):
                 "employee_name": order.employee.name if order.employee else "",
             })
 
-        result = {
-            "pendentes": phases_map.get("PENDENTE", []),
-            "em_producao": phases_map.get("EM_PRODUCAO", []),
-            "recusadas": phases_map.get("RECUSADA", []),
-            "canceladas": phases_map.get(CANCELLED, []),
-            "aguardando_retirada": phases_map.get("AGUARDANDO_RETIRADA", []),
-            "aguardando_devolucao": phases_map.get("AGUARDANDO_DEVOLUCAO", []),
-            "finalizadas": phases_map.get("FINALIZADO", []),
-            "total_pendentes": len(phases_map.get("PENDENTE", [])),
-            "total_em_producao": len(phases_map.get("EM_PRODUCAO", [])),
-            "total_recusadas": len(phases_map.get("RECUSADA", [])),
-            "total_canceladas": len(phases_map.get(CANCELLED, [])),
-            "total_do_dia": today_orders.count(),
-        }
+        listed = {phase for _, phase in self.OS_DO_DIA_LISTAS}
+        result = {key: phases_map.get(phase, []) for key, phase in self.OS_DO_DIA_LISTAS}
+        result["outras"] = [
+            item
+            for phase, items in phases_map.items()
+            if phase not in listed
+            for item in items
+        ]
+        result.update({
+            "total_pendentes": len(result["pendentes"]),
+            "total_em_producao": len(result["em_producao"]),
+            "total_recusadas": len(result["recusadas"]),
+            "total_canceladas": len(result["canceladas"]),
+            "total_do_dia": total,
+        })
         return result
 
-    def _calculate_financial_metrics(self, today, week_start, month_start, payment_rows):
+    def _calculate_financial_metrics(self, today, week_start, month_start, received_by_day):
         """Calcula métricas financeiras - dia, semana, mês"""
         # Fases consideradas como confirmadas (OS fechadas)
         confirmed_phases = list(self.FASES_FECHADAS)
@@ -2865,10 +2959,6 @@ class ServiceOrderDashboardAPIView(APIView):
             "semana": {"total_pedidos": 0.00, "total_recebido": 0.00, "numero_pedidos": 0},
             "mes": {"total_pedidos": 0.00, "total_recebido": 0.00, "numero_pedidos": 0},
         }
-
-        today_str = str(today)
-        week_start_str = str(week_start)
-        month_start_str = str(month_start)
 
         # Total de pedidos (dia/semana/mês) - apenas OS confirmadas, numa
         # ÚNICA query com agregação condicional (antes: 3 queries + soma em
@@ -2901,29 +2991,11 @@ class ServiceOrderDashboardAPIView(APIView):
         resultados["mes"]["total_pedidos"] = float(pedidos["mes_total"] or 0)
         resultados["mes"]["numero_pedidos"] = pedidos["mes_n"]
 
-        # Soma TODOS os pagamentos (sinal + restante) pela data real de
-        # pagamento, reutilizando payment_rows (buscado uma única vez).
-        # Cada OS aparece uma única vez em payment_rows, então cada pagamento
-        # conta exatamente uma vez — isso corrige o bug legado que contava em
-        # dobro os pagamentos de OS virtuais que também estavam em fase
-        # confirmada (mesma semântica do total_recebido dos KPIs).
-        for payment_details in payment_rows:
-            if not (payment_details and isinstance(payment_details, list)):
-                continue
-            for pag in payment_details:
-                pag_data = pag.get("data", "")
-                pag_date = pag_data[:10] if pag_data else None
-                if not pag_date:
-                    continue
-                amt = float(pag.get("amount", 0))
-                if pag.get("tipo") == "estorno":
-                    amt = -abs(amt)
-                if pag_date == today_str:
-                    resultados["dia"]["total_recebido"] += amt
-                if week_start_str <= pag_date <= today_str:
-                    resultados["semana"]["total_recebido"] += amt
-                if month_start_str <= pag_date <= today_str:
-                    resultados["mes"]["total_recebido"] += amt
+        # Recebido pela mesma regra dos KPIs (voucher fora, estorno negativo), sem
+        # os filtros do painel: o bloco sempre mostra a loja inteira.
+        periods = (("dia", today), ("semana", week_start), ("mes", month_start))
+        for key, start in periods:
+            resultados[key]["total_recebido"] = float(self._sum_days(received_by_day, start, today))
 
         return resultados
 
@@ -3885,11 +3957,7 @@ class ServiceOrderFinanceSummaryAPIView(APIView):
         # Só OS que podem gerar transação, e só as colunas usadas abaixo.
         # order_by("id") mantém estável a ordem de empates entre uma página e outra.
         orders = (
-            ServiceOrder.objects.filter(
-                models.Q(payment_details__isnull=False)
-                | models.Q(advance_payment__gt=0)
-                | models.Q(service_order_phase__name="FINALIZADO", remaining_payment__gt=0)
-            )
+            payment_source_orders()
             .select_related("service_order_phase", "renter")
             .only(
                 "advance_payment",
@@ -3917,6 +3985,7 @@ class ServiceOrderFinanceSummaryAPIView(APIView):
 
         transactions = []
         total_amount = Decimal("0")
+        total_voucher = Decimal("0")
         totals_by_method = {}
 
         # Cancelamento preserva caixa (item #12): we INTENTIONALLY do NOT exclude
@@ -3954,8 +4023,14 @@ class ServiceOrderFinanceSummaryAPIView(APIView):
                     "client_name": client_name,
                     "description": order.observations,
                     "phase": phase_name,
+                    "is_non_cash": is_non_cash(row["method"]),
+                    "order_cancelled": phase_name == CANCELLED,
                 })
-                total_amount += row["amount"]
+                # Voucher não é dinheiro entrando: fica fora do total e vai à parte.
+                if is_non_cash(row["method"]):
+                    total_voucher += row["amount"]
+                else:
+                    total_amount += row["amount"]
 
         # Mais recente primeiro; linha sem hora fica depois das com hora do mesmo dia.
         def _sort_key(t):
@@ -3978,6 +4053,7 @@ class ServiceOrderFinanceSummaryAPIView(APIView):
             "total_pages": total_pages,
             "total_transactions": total_transactions,
             "total_amount": total_amount,
+            "total_voucher": total_voucher,
             "transactions": paginated_transactions,
             "totals_by_method": totals_by_method,
             "applied_filters": {
@@ -4720,26 +4796,51 @@ class ServiceOrderPlanilhaAPIView(APIView):
     # Venda cancelada é fechamento "SIM" e entra no total vendido pelo valor retido.
     CONFIRMED_PHASES = set(SOLD_PHASES)
 
-    def _build_row(self, order, pag_date, pag_amount, pag_method, pag_tipo):
-        """Build a single planilha row from an order + payment entry."""
+    def _build_row(self, order, transaction, in_period):
+        """Linha da planilha para um lançamento (transaction de iter_transactions).
+
+        `transaction` None é a linha da OS sem pagamento (valor 0, no dia da OS).
+        `in_period`: a OS foi aberta dentro do período filtrado.
+        """
+        if transaction is None:
+            pag_date, pag_amount, pag_method, pag_tipo, parcelas = (
+                str(order.order_date), 0, "", "sinal", None,
+            )
+        else:
+            pag_date = transaction["date"]
+            pag_amount = float(transaction["amount"])
+            pag_method = transaction["method"]
+            pag_tipo = transaction["tipo"]
+            parcelas = transaction["parcelas"]
+        phase_name = order.service_order_phase.name if order.service_order_phase else ""
+        # Só pagamento: não é a linha do atendimento (avulso, parcela posterior, ou
+        # sinal de OS aberta fora do período), então não conta como OS do período.
+        is_payment_only = order.is_virtual or pag_tipo != "sinal" or not in_period
+        common = {
+            "data": pag_date,
+            "valor": pag_amount,
+            "forma_pgto": pag_method,
+            "parcelas": parcelas,
+            "tipo": pag_tipo,
+            "is_payment_only": is_payment_only,
+            "justificativa": order.observations or "",
+        }
         if order.is_virtual:
             return {
-                "data": pag_date,
+                **common,
                 "numero_os": "",
                 "cliente": "",
                 "atendente": "",
                 "fechamento": "",
                 "canal": "",
                 "nome_cliente": order.client_name or (order.renter.name if order.renter else ""),
-                "valor": pag_amount,
-                "forma_pgto": pag_method,
                 "valor_total_venda": "",
-                "justificativa": order.observations or "",
                 "fase": "VIRTUAL",
-                "tipo": pag_tipo,
+                "tem_prova": False,
+                "data_prova": None,
+                "cancelada": False,
             }
 
-        phase_name = order.service_order_phase.name if order.service_order_phase else ""
         if phase_name in self.CONFIRMED_PHASES:
             fechamento = "SIM"
         elif phase_name == "RECUSADA":
@@ -4747,19 +4848,18 @@ class ServiceOrderPlanilhaAPIView(APIView):
         else:
             fechamento = ""
         return {
-            "data": pag_date,
+            **common,
             "numero_os": order.id,
             "cliente": order.renter_role or "",
             "atendente": order.employee.name if order.employee else "",
             "fechamento": fechamento,
             "canal": order.came_from or "",
             "nome_cliente": order.renter.name if order.renter else order.client_name or "",
-            "valor": pag_amount,
-            "forma_pgto": pag_method,
             "valor_total_venda": float(order.total_value or 0) if pag_tipo == "sinal" else "",
-            "justificativa": order.observations or "",
             "fase": phase_name,
-            "tipo": pag_tipo,
+            "tem_prova": order.prova_date is not None,
+            "data_prova": order.prova_date.isoformat() if order.prova_date else None,
+            "cancelada": phase_name == CANCELLED,
         }
 
     def get(self, request):
@@ -4794,11 +4894,14 @@ class ServiceOrderPlanilhaAPIView(APIView):
                     "order_date",
                     "payment_details",
                     "advance_payment",
+                    "remaining_payment",
+                    "data_devolvido",
                     "payment_method",
                     "total_value",
                     "observations",
                     "renter_role",
                     "came_from",
+                    "prova_date",
                     "renter__name",
                     "employee__name",
                     "service_order_phase__name",
@@ -4830,95 +4933,50 @@ class ServiceOrderPlanilhaAPIView(APIView):
                     q |= models.Q(id=int(search))
                 qs = qs.filter(q).distinct()
 
-            # Build payment-level rows (one row per payment entry)
+            # Uma linha por lançamento (mesmo leitor do Financeiro e do Painel), pela
+            # data do pagamento no relógio de São Paulo; OS sem pagamento algum
+            # aparece com valor 0 no dia da OS.
             rows = []
-            seen_os_ids = set()
-            total_recebido = Decimal("0")
+            transactions = []
+
+            def in_range(day):
+                return bool(day) and not (
+                    (start_date and day < start_date) or (end_date and day > end_date)
+                )
 
             for order in qs.iterator():
-                if order.payment_details and isinstance(order.payment_details, list):
-                    for pag in order.payment_details:
-                        amt = float(pag.get("amount", 0))
-                        if amt <= 0 and pag.get("tipo") != "estorno":
-                            continue
-                        pm = pag.get("forma_pagamento", "")
-                        tipo = pag.get("tipo", "sinal")
-                        pag_data = pag.get("data", "")
-                        pag_date = pag_data[:10] if pag_data else str(order.order_date)
-
-                        # Date filter on payment date
-                        if start_date and pag_date < start_date:
-                            continue
-                        if end_date and pag_date > end_date:
-                            continue
-
-                        effective_amt = -abs(amt) if tipo == "estorno" else amt
-
-                        rows.append(self._build_row(order, pag_date, effective_amt, pm, tipo))
-                        total_recebido += Decimal(str(effective_amt))
-                        seen_os_ids.add(order.id)
-
-                elif order.advance_payment and float(order.advance_payment) > 0:
-                    # Fallback: no payment_details, use advance_payment with order_date
-                    fallback_date = str(order.order_date)
-                    if start_date and fallback_date < start_date:
+                order_in_period = in_range(str(order.order_date))
+                order_rows = list(iter_transactions(order))
+                for transaction in order_rows:
+                    if not in_range(transaction["date"]):
                         continue
-                    if end_date and fallback_date > end_date:
-                        continue
-
-                    rows.append(self._build_row(
-                        order, fallback_date,
-                        float(order.advance_payment),
-                        order.payment_method or "",
-                        "sinal",
-                    ))
-                    total_recebido += order.advance_payment
-                    seen_os_ids.add(order.id)
-
-                else:
-                    # Orders with no payments (e.g. PENDENTE) — show with valor=0
-                    fallback_date = str(order.order_date)
-                    if start_date and fallback_date < start_date:
-                        continue
-                    if end_date and fallback_date > end_date:
-                        continue
-                    rows.append(self._build_row(order, fallback_date, 0, "", "sinal"))
-                    seen_os_ids.add(order.id)
+                    rows.append(self._build_row(order, transaction, order_in_period))
+                    transactions.append(transaction)
+                if not order_rows and order_in_period:
+                    rows.append(self._build_row(order, None, True))
 
             # Sort by date DESC, then OS id DESC
             rows.sort(key=lambda r: (r["data"] or "", r.get("numero_os") or 0), reverse=True)
-
-            # Totals — OS count, fechadas, conversão only from sinal rows (OS creation day)
-            # Restante/parcial payments on other days should NOT inflate OS counts
             total_count = len(rows)
-            sinal_os = {r["numero_os"] for r in rows if r.get("numero_os") and r.get("tipo") == "sinal" and r["fase"] != "VIRTUAL"}
-            sinal_virtual = sum(1 for r in rows if r["fase"] == "VIRTUAL")
-            total_os_count = len(sinal_os) + sinal_virtual
-            closed_os = {r["numero_os"] for r in rows if r.get("numero_os") and r.get("tipo") == "sinal" and r.get("fechamento") == "SIM"}
-            taxa_conversao = round(len(closed_os) / len(sinal_os) * 100, 1) if sinal_os else 0
 
-            # Total vendido — aligned with Dashboard (item #9):
-            # Sum total_value for confirmed (non-refused) non-virtual OS whose
-            # order_date falls in the filter range. This is independent of the
-            # payment-centric row list above, and matches Dashboard._calculate_kpis.
-            vendido_qs = ServiceOrder.objects.filter(
-                is_virtual=False,
-                service_order_phase__name__in=list(self.CONFIRMED_PHASES),
-            )
+            # Totais de OS pelas OS abertas no período (não pelas linhas de pagamento):
+            # mesma regra e mesmos números do total_atendimentos do Painel.
+            period_orders = qs.filter(is_virtual=False)
             if start_date:
-                vendido_qs = vendido_qs.filter(order_date__gte=start_date)
+                period_orders = period_orders.filter(order_date__gte=start_date)
             if end_date:
-                vendido_qs = vendido_qs.filter(order_date__lte=end_date)
-            total_vendido = vendido_qs.aggregate(
-                s=models.Sum("total_value")
-            )["s"] or Decimal("0")
+                period_orders = period_orders.filter(order_date__lte=end_date)
+            counts = order_kpis(period_orders)
+            total_recebido, total_voucher = split_received(transactions)
 
             totals = {
-                "total_os": total_os_count,
-                "total_fechadas": len(closed_os),
-                "taxa_conversao": taxa_conversao,
+                "total_os": counts["total_atendimentos"],
+                "total_fechadas": counts["atendimentos_fechados"],
+                "taxa_conversao": counts["taxa_conversao"],
                 "total_recebido": float(total_recebido),
-                "total_vendido": float(total_vendido),
+                "total_vendido": float(counts["total_vendido"]),
+                "total_voucher": float(total_voucher),
+                "total_lancamentos_avulsos": sum(1 for r in rows if r["fase"] == "VIRTUAL"),
             }
 
             # Available filter options

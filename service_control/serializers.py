@@ -802,6 +802,11 @@ class ServiceOrderFinanceTransactionSerializer(serializers.Serializer):
         required=False, default=False, help_text="Indica se a transação é de uma OS virtual")
     client_name = serializers.CharField(allow_null=True, required=False, help_text="Nome do cliente")
     description = serializers.CharField(allow_null=True, required=False, help_text="Descrição/observações")
+    is_non_cash = serializers.BooleanField(
+        required=False, default=False,
+        help_text="Pagamento com voucher: não é dinheiro entrando e fica fora de total_amount")
+    order_cancelled = serializers.BooleanField(
+        required=False, default=False, help_text="A OS do lançamento está CANCELADA")
 
 
 class ServiceOrderFinanceSummarySerializer(serializers.Serializer):
@@ -811,7 +816,11 @@ class ServiceOrderFinanceSummarySerializer(serializers.Serializer):
     total_pages = serializers.IntegerField(help_text="Total de páginas disponíveis")
     total_transactions = serializers.IntegerField(help_text="Número total de transações")
     total_amount = serializers.DecimalField(
-        max_digits=14, decimal_places=2, help_text="Valor total somado de TODAS as transações (não paginado)")
+        max_digits=14, decimal_places=2,
+        help_text="Total recebido de TODAS as transações filtradas (não paginado), sem voucher")
+    total_voucher = serializers.DecimalField(
+        max_digits=14, decimal_places=2, required=False,
+        help_text="Soma dos pagamentos com voucher das transações filtradas (não é caixa)")
     transactions = ServiceOrderFinanceTransactionSerializer(many=True, help_text="Lista de transações da página atual")
     totals_by_method = serializers.DictField(
         child=serializers.DecimalField(max_digits=14, decimal_places=2),

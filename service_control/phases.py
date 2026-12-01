@@ -115,6 +115,22 @@ def is_late(order, today):
     return False
 
 
+def late_due(order, today):
+    """("retirada" | "devolucao", data vencida) de uma OS atrasada; None se não está.
+
+    A data é a que tornou a OS atrasada pela regra de is_late: a retirada/devolução
+    marcada, ou o evento quando é ele que venceu.
+    """
+    if not is_late(order, today):
+        return None
+    event_day = _event_day(order)
+    if order.service_order_phase.name == AWAITING_PICKUP:
+        if order.retirada_date and order.retirada_date < today:
+            return "retirada", order.retirada_date
+        return "retirada", event_day
+    return "devolucao", order.devolucao_date or event_day
+
+
 def late_reason(order, today):
     """Texto da coluna de justificativa na aba ATRASADO; None se não está atrasada."""
     if not is_late(order, today) or order.service_order_phase.name != AWAITING_RETURN:

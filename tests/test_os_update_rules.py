@@ -426,7 +426,9 @@ class TestPartnershipVoucherMigration:
         for o in (voucher, voucher_sem_obs, link, parceria):
             o.refresh_from_db()
         assert (voucher.partnership_type, voucher.observations) == ("VOUCHER", "Cliente da rádio")
-        assert (voucher_sem_obs.partnership_type, voucher_sem_obs.observations) == ("VOUCHER", None)
+        # A ida grava o mesmo marcador para NULL e para vazio; a volta devolve vazio
+        # (o que o formulário grava), então NULL também volta como "".
+        assert (voucher_sem_obs.partnership_type, voucher_sem_obs.observations) == ("VOUCHER", "")
         assert link.partnership_type == "LINK"
         # PARCERIA de origem não vira VOUCHER na volta
         assert parceria.partnership_type == "PARCERIA"

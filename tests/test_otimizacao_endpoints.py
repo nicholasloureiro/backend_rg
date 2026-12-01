@@ -317,8 +317,10 @@ class TestPlanilhaPreservaValores:
 
     def test_linhas_e_totais(self, admin_client, carteira):
         n, resp = queries_de(admin_client, self.URL)
-        assert resp.data["totals"]["total_recebido"] == 610.0  # planilha não inclui restante legado
-        assert resp.data["count"] == 10  # OS sem dinheiro aparecem com valor 0
+        # Mesmo leitor do Financeiro: o restante da OS legada finalizada (70) entra,
+        # e o total bate com o total_amount de lá (680).
+        assert resp.data["totals"]["total_recebido"] == 680.0
+        assert resp.data["count"] == 11  # OS sem dinheiro aparecem com valor 0
         linhas = resp.data["results"]
         zerada = [l for l in linhas if l["numero_os"] == carteira["sem_dinheiro"].id]
         assert [l["valor"] for l in zerada] == [0]
