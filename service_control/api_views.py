@@ -172,6 +172,11 @@ MSG_CLOSED_ORDER_ADMIN_ONLY = (
 )
 
 
+MSG_UNDO_CANCEL_ADMIN_ONLY = (
+    "Apenas administradores podem desfazer um cancelamento: o voucher do cliente seria anulado."
+)
+
+
 def _request_is_admin(request):
     return requester_is_admin(request.user)
 
@@ -2295,6 +2300,12 @@ class ServiceOrderReturnToPendingAPIView(APIView):
             was_recusada = service_order.service_order_phase.name == "RECUSADA"
             # Cancelada já contou como venda no dia dela: não é resgate, não muda de dia.
             was_cancelled = service_order.service_order_phase.name == CANCELLED
+
+            # Sair de CANCELADA anula o voucher do cliente e apaga a multa, como na
+            # troca de fase (já só do administrador). Por aqui o atendente da OS
+            # desfazia até o cancelamento feito pelo administrador.
+            if was_cancelled and not is_admin:
+                return Response({"error": MSG_UNDO_CANCEL_ADMIN_ONLY}, status=status.HTTP_403_FORBIDDEN)
 
             # Retornar para pendente
             service_order.service_order_phase = pendente_phase

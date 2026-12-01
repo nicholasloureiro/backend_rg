@@ -15,7 +15,11 @@ Funcionalidade: desfazer o cancelamento pela troca de fase
     Então recebe as fases para onde ela pode voltar (RECUSADA só sem pagamento)
     E, se o voucher do cancelamento já foi usado, o motivo do bloqueio
 
-  Cenário: o atendente da OS desfaz pelo "voltar para pendente"
+  Cenário: só o administrador desfaz pelo "voltar para pendente" (revisão round 2)
+    Dado uma OS CANCELADA (por quem for)
+    Quando o atendente da própria OS chama return-to-pending
+    Então 403 e a OS, a multa e o voucher do cliente ficam como estavam
+    (antes ele desfazia até o cancelamento feito pelo administrador e anulava o voucher)
 """
 from datetime import date
 from decimal import Decimal
@@ -90,18 +94,58 @@ class TestChangePhaseOutOfCancelled:
         voucher.refresh_from_db()
         assert voucher.status == "CANCELADO" and voucher.balance == Decimal("0")
 
-    def test_attendant_of_the_order_returns_it_to_pending(
+    def test_attendant_of_the_order_cannot_undo_the_cancellation(
+        self, api_client, admin_user, phases, attendant_user, client_person, cancel_reason
+    ):
+        order = _order(client_person, attendant_user)
+        api_client.force_authenticate(user=admin_user.user)
+        _cancel(api_client, order, cancel_reason)
+        voucher = Voucher.objects.get(origin_order=order)
+        api_client.force_authenticate(user=attendant_user.user)
+        response = api_client.post(f"/api/v1/service-orders/{order.id}/return-to-pending/")
+        assert response.status_code == 403, response.json()
+        assert response.json()["error"] == (
+            "Apenas administradores podem desfazer um cancelamento: o voucher do cliente seria anulado."
+        )
+        order.refresh_from_db()
+        assert order.service_order_phase.name == "CANCELADA"
+        assert order.data_cancelamento is not None
+        voucher.refresh_from_db()
+        assert voucher.status == "ATIVO"
+
+    def test_attendant_cannot_undo_through_change_phase_either(
         self, api_client, admin_user, phases, attendant_user, client_person, cancel_reason
     ):
         order = _order(client_person, attendant_user)
         api_client.force_authenticate(user=admin_user.user)
         _cancel(api_client, order, cancel_reason)
         api_client.force_authenticate(user=attendant_user.user)
-        response = api_client.post(f"/api/v1/service-orders/{order.id}/return-to-pending/")
+        response = api_client.post(
+            f"/api/v1/service-orders/{order.id}/change-phase/", {"target_phase": "PENDENTE"}, format="json"
+        )
+        assert response.status_code == 403
+        order.refresh_from_db()
+        assert order.service_order_phase.name == "CANCELADA"
+
+    def test_admin_undoes_the_cancellation_through_return_to_pending(
+        self, admin_client, phases, attendant_user, client_person, cancel_reason
+    ):
+        order = _order(client_person, attendant_user)
+        _cancel(admin_client, order, cancel_reason)
+        response = admin_client.post(f"/api/v1/service-orders/{order.id}/return-to-pending/")
         assert response.status_code == 200, response.json()
         order.refresh_from_db()
         assert order.service_order_phase.name == "PENDENTE"
         assert order.total_value == Decimal("400.00")
+
+    def test_attendant_still_rescues_their_refused_order(
+        self, attendant_client, phases, attendant_user, client_person
+    ):
+        order = _order(client_person, attendant_user, paid="0", phase="RECUSADA")
+        response = attendant_client.post(f"/api/v1/service-orders/{order.id}/return-to-pending/")
+        assert response.status_code == 200, response.json()
+        order.refresh_from_db()
+        assert order.service_order_phase.name == "PENDENTE"
 
 
 @pytest.mark.django_db
