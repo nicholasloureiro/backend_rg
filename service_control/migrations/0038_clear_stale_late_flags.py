@@ -8,7 +8,8 @@ e a flag gravada só vale em AGUARDANDO_RETIRADA.
 
 A volta não tem como saber quais flags existiam; ela remarca as OS que foram
 retiradas depois do prazo (retirada_date ou evento antes do dia da retirada),
-que é exatamente quando a flag antiga ficava presa.
+que é exatamente quando a flag antiga ficava presa. Perda aceita (ADR-0010): a
+volta não restaura os valores antigos da flag, e nada mais lê a flag gravada.
 """
 
 from zoneinfo import ZoneInfo

@@ -4,7 +4,7 @@ Date: 2026-04-19
 
 ## Status
 
-Accepted
+Accepted. The totalizer table below is superseded by ADR-0012 (OS counted by `order_date`, one rule for total recebido).
 
 ## Context
 
